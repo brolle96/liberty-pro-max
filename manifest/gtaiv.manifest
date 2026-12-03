@@ -896,3 +896,30 @@ hook 0088A1ED 0088A1F3   # mov cl,[font]: a CJK string drawn with font 2, before
 hook 00884BC0 00884BC3   # sub esp,0x24: the string-width function, the same font
 hook 00884121 00884128   # mov cl,[slot font]: the menus' per-character width, font 2 for CJK
 hook 00858DE6 00858DF7   # the loading screen's save name: copied wide in Chinese, not through bytes
+
+# Rotation packing in readable C (src/quat_pack.inc; GTAIV_QPACK=0 the lifted code).
+replace 00C94DC0 QuantizeRange
+replace 00C94E80 QuantizeRangeFtol
+replace 00C94F40 PackQuaternion
+
+# The replay recorder's frame (CReplayMgr::Process 007EB440 calls 007E9520): off by default (GTAIV_REPLAY_REC=1 enables it).
+hook 007EB4FD 007EB502
+
+# RMPTFX Update hot functions (src/ptx_keyframe.inc + native.list).
+replace 0068AC60 Native_0068AC60
+replace 0068C500 Native_0068C500
+replace 0068E9D0 PtxKeyframeProp5
+replace 0068EAB0 PtxKeyframeProp6
+replace 0068EB90 PtxKeyframeProp7
+replace 0068FEA0 Native_0068FEA0
+replace 00690490 CopyPtxSpriteState
+replace 006929A0 Native_006929A0
+replace 006941A0 Native_006941A0
+replace 006AC720 Native_006AC720
+replace 006AC7A0 Native_006AC7A0
+replace 006AC8C0 Native_006AC8C0
+replace 006AC9C0 Native_006AC9C0
+
+# RenderThread shader constant dirty-cache checks (src/render_hot.inc).
+replace 00417550 SetPixelShaderConstF
+replace 004177F0 SetVertexShaderConstF

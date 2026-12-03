@@ -18,6 +18,7 @@
 #include "native.h"
 #include "rt_anticull.h"
 #include "runtime/gfx/device.h"
+#include "runtime/log.h"
 
 #pragma clang fp contract(off)
 
@@ -442,6 +443,15 @@ void Anticull_00A1DC10(Ctx& c);
 #include "native/00CF5620.inc"
 #include "native/00CF72E0.inc"
 #include "native/00CF931C.inc"
+#include "native/0068AC60.inc"
+#include "native/0068C500.inc"
+#include "native/0068FEA0.inc"
+#include "native/006929A0.inc"
+#include "native/006941A0.inc"
+#include "native/006AC720.inc"
+#include "native/006AC7A0.inc"
+#include "native/006AC8C0.inc"
+#include "native/006AC9C0.inc"
 
 #define NATIVE(VA)                                                      \
   void f_##VA##_lifted(Ctx& c);                                         \
@@ -454,17 +464,17 @@ void Anticull_00A1DC10(Ctx& c);
       f_##VA##_lifted(c);                                               \
   }
 
-NATIVE(00567940)
+#include "bound_support.inc"
 NATIVE(0059ABA0)
 NATIVE(00AEDEE0)
 NATIVE(004FFB70)
-NATIVE(005B10C0)
+#include "simplex_tri.inc"
 NATIVE(0041A340)
 NATIVE(00AE3180)
 NATIVE(00956030)
 NATIVE(004135D0)
 NATIVE(00AEDFE0)
-NATIVE(00A390C0)
+#include "bvh_query.inc"
 NATIVE(004E19C0)
 NATIVE(0061DBB0)
 NATIVE(00518A20)
@@ -675,7 +685,7 @@ void f_004151B0(Ctx& c) {
     f_004151B0_lifted(c);
 }
 NATIVE(006A0960)
-NATIVE(00413A60)
+#include "render_hot.inc"
 NATIVE(00414C20)
 NATIVE(00404680)
 NATIVE(00404B60)
@@ -698,7 +708,7 @@ NATIVE(00C59730)
 NATIVE(00A42670)
 NATIVE(00906510)
 NATIVE(008600D0)
-NATIVE(009148C0)
+// 009148C0 defined in bvh_query.inc
 NATIVE(00AEC4A0)
 NATIVE(00905240)
 NATIVE(0061CD50)
@@ -740,7 +750,7 @@ NATIVE(0091EFB0)
 NATIVE(008C9040)
 NATIVE(0066C230)
 NATIVE(0058D520)
-NATIVE(00954F90)
+// 00954F90 defined in render_hot.inc
 NATIVE(0085E390)
 NATIVE(0058E910)
 NATIVE(00902A30)
@@ -875,12 +885,10 @@ NATIVE(00663F70)
 NATIVE(00664ED0)
 NATIVE(0066C6A0)
 NATIVE(0066D1E0)
-NATIVE(0067C380)
+#include "ptx_keyframe.inc"
 NATIVE(00683730)
-NATIVE(00683E70)
 NATIVE(00683F50)
 NATIVE(006845A0)
-NATIVE(00684830)
 NATIVE(00684910)
 NATIVE(006882A0)
 NATIVE(006883F0)
@@ -1107,5 +1115,27 @@ NATIVE(00CA3F90)
 NATIVE(00CF5620)
 NATIVE(00CF72E0)
 NATIVE(00CF931C)
+
+#include "quat_pack.inc"
+
+#define PTX_NATIVE(VA)                                                  \
+  void f_##VA##_lifted(Ctx& c);                                         \
+  void f_##VA(Ctx& c) {                                                 \
+    static const bool on = native::On() && native::Enabled(0x##VA);     \
+    if (ptx_keyframe::On() && native::Use(c, on, Native_##VA##_x87))    \
+      Native_##VA(c);                                                   \
+    else                                                                \
+      f_##VA##_lifted(c);                                               \
+  }
+
+PTX_NATIVE(0068AC60)
+PTX_NATIVE(0068C500)
+PTX_NATIVE(0068FEA0)
+PTX_NATIVE(006929A0)
+PTX_NATIVE(006941A0)
+PTX_NATIVE(006AC720)
+PTX_NATIVE(006AC7A0)
+PTX_NATIVE(006AC8C0)
+PTX_NATIVE(006AC9C0)
 
 }  // namespace recomp::gen

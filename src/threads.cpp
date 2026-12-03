@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -49,7 +50,7 @@ constexpr Rule kRules[] = {
     {0x007BC460, kJob},           // GTA Audio Update: main joins it every frame
     {0x00799A20, kInitiated},     // [RAGE Audio] - Engine Thread
     {0x006B1C10, kInitiated},     // [RAGE] crmtScheduler[n]
-    {0x00965010, kInitiated},     // RMPTFX Update
+    {0x00965010, kInteractive},   // RMPTFX Update: main joins it every frame in 008A1860 (2-3.6 ms stall)
     {0x0045C1C0, kInitiated},     // [RAGE] pgStreamer::Worker: feeds streaming
     {0x0099B8D0, kInitiatedLow},  // PathServerThread
     {0x00971690, kInitiatedLow},  // AsyncProbeMgr
@@ -77,6 +78,13 @@ bool GtaivThreadQos(recomp::gaddr entry, uint64_t param, ThreadQos* out) {
     const std::string name = arg ? recomp::GStr(arg) : "";
     const bool frame = !name.compare(0, 11, "gtaDefSched") || !name.compare(0, 12, "EntityRender");
     *out = frame ? kJob : kInitiated;
+    return true;
+  }
+  if (va == 0x00965010) {
+    const char* e = std::getenv("GTAIV_RMPTFX_QOS");
+    if (e && !std::strcmp(e, "initiated")) { *out = kInitiated; return true; }
+    if (e && !std::strcmp(e, "job")) { *out = kJob; return true; }
+    *out = kInteractive;
     return true;
   }
   for (const Rule& r : kRules)
