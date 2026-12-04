@@ -16,6 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "runtime/lifted.h"
 #include "runtime/runtime.h"
@@ -69,6 +72,73 @@ inline uint64_t U64(double d) {
 struct V {
   uint32_t l[4];
 };
+
+// Bit-exact IEEE-754 packed 128-bit SSE operations using ARM64 NEON.
+#if defined(__aarch64__)
+[[gnu::always_inline]] inline void VAddPS(V& d, const V& s) {
+  float32x4_t a = vreinterpretq_f32_u32(vld1q_u32(d.l));
+  float32x4_t b = vreinterpretq_f32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vaddq_f32(a, b)));
+}
+[[gnu::always_inline]] inline void VSubPS(V& d, const V& s) {
+  float32x4_t a = vreinterpretq_f32_u32(vld1q_u32(d.l));
+  float32x4_t b = vreinterpretq_f32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vsubq_f32(a, b)));
+}
+[[gnu::always_inline]] inline void VMulPS(V& d, const V& s) {
+  float32x4_t a = vreinterpretq_f32_u32(vld1q_u32(d.l));
+  float32x4_t b = vreinterpretq_f32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vmulq_f32(a, b)));
+}
+[[gnu::always_inline]] inline void VDivPS(V& d, const V& s) {
+  float32x4_t a = vreinterpretq_f32_u32(vld1q_u32(d.l));
+  float32x4_t b = vreinterpretq_f32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vdivq_f32(a, b)));
+}
+[[gnu::always_inline]] inline void VSqrtPS(V& d, const V& s) {
+  float32x4_t b = vreinterpretq_f32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vsqrtq_f32(b)));
+}
+[[gnu::always_inline]] inline void VMinPS(V& d, const V& s) {
+  uint32x4_t au = vld1q_u32(d.l), bu = vld1q_u32(s.l);
+  uint32x4_t m = vcltq_f32(vreinterpretq_f32_u32(au), vreinterpretq_f32_u32(bu));
+  vst1q_u32(d.l, vbslq_u32(m, au, bu));
+}
+[[gnu::always_inline]] inline void VMaxPS(V& d, const V& s) {
+  uint32x4_t au = vld1q_u32(d.l), bu = vld1q_u32(s.l);
+  uint32x4_t m = vcgtq_f32(vreinterpretq_f32_u32(au), vreinterpretq_f32_u32(bu));
+  vst1q_u32(d.l, vbslq_u32(m, au, bu));
+}
+[[gnu::always_inline]] inline void VAndPS(V& d, const V& s) {
+  vst1q_u32(d.l, vandq_u32(vld1q_u32(d.l), vld1q_u32(s.l)));
+}
+[[gnu::always_inline]] inline void VOrPS(V& d, const V& s) {
+  vst1q_u32(d.l, vorrq_u32(vld1q_u32(d.l), vld1q_u32(s.l)));
+}
+[[gnu::always_inline]] inline void VXorPS(V& d, const V& s) {
+  vst1q_u32(d.l, veorq_u32(vld1q_u32(d.l), vld1q_u32(s.l)));
+}
+[[gnu::always_inline]] inline void VAndNPS(V& d, const V& s) {
+  vst1q_u32(d.l, vbicq_u32(vld1q_u32(s.l), vld1q_u32(d.l)));
+}
+[[gnu::always_inline]] inline void VCvtDQ2PS(V& d, const V& s) {
+  int32x4_t si = vreinterpretq_s32_u32(vld1q_u32(s.l));
+  vst1q_u32(d.l, vreinterpretq_u32_f32(vcvtq_f32_s32(si)));
+}
+#else
+inline void VAddPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(F(d.l[i]) + F(s.l[i])); }
+inline void VSubPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(F(d.l[i]) - F(s.l[i])); }
+inline void VMulPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(F(d.l[i]) * F(s.l[i])); }
+inline void VDivPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(F(d.l[i]) / F(s.l[i])); }
+inline void VSqrtPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(std::sqrt(F(s.l[i]))); }
+inline void VMinPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = F(d.l[i]) < F(s.l[i]) ? d.l[i] : s.l[i]; }
+inline void VMaxPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = F(d.l[i]) > F(s.l[i]) ? d.l[i] : s.l[i]; }
+inline void VAndPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] &= s.l[i]; }
+inline void VOrPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] |= s.l[i]; }
+inline void VXorPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] ^= s.l[i]; }
+inline void VAndNPS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = ~d.l[i] & s.l[i]; }
+inline void VCvtDQ2PS(V& d, const V& s) { for (int i = 0; i < 4; i++) d.l[i] = U(float(int32_t(s.l[i]))); }
+#endif
 
 inline void XmmIn(const Ctx& c, V& x0, V& x1, V& x2, V& x3, V& x4, V& x5, V& x6, V& x7) {
   V* x[8] = {&x0, &x1, &x2, &x3, &x4, &x5, &x6, &x7};

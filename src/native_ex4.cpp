@@ -24,7 +24,7 @@ inline bool NativeEx2On() {
       f_##VA##_lifted(c);                                               \
   }
 
-#include "native/004746D0.inc"
+// overridden in fast_hotloops.inc: #include "native/004746D0.inc"
 #include "native/00793480.inc"
 #include "native/0048F0B0.inc"
 #include "native/00470F20.inc"
@@ -198,7 +198,7 @@ inline bool NativeEx2On() {
 #include "native/00962D30.inc"
 #include "native/0099AC10.inc"
 
-NATIVE_EX2(004746D0)
+// overridden in fast_hotloops.inc: NATIVE_EX2(004746D0)
 NATIVE_EX2(00793480)
 NATIVE_EX2(0048F0B0)
 NATIVE_EX2(00470F20)

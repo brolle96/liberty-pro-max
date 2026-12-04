@@ -28,6 +28,8 @@ struct Api {
   void (*set_vs_b)(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) = nullptr;
   void (*set_ps_i)(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) = nullptr;
   void (*set_ps_b)(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) = nullptr;
+  void (*draw_idx)(uint32_t dev, uint32_t prim, int32_t base_v, uint32_t min_v,
+                   uint32_t num_v, uint32_t start_idx, uint32_t prim_count) = nullptr;
   bool ok = false;
 };
 
@@ -73,9 +75,10 @@ static inline bool EnsureApiFor(uint32_t dev) {
   g_api.set_vs_b = reinterpret_cast<decltype(g_api.set_vs_b)>(load("recomp_d3d9_set_vs_b"));
   g_api.set_ps_i = reinterpret_cast<decltype(g_api.set_ps_i)>(load("recomp_d3d9_set_ps_i"));
   g_api.set_ps_b = reinterpret_cast<decltype(g_api.set_ps_b)>(load("recomp_d3d9_set_ps_b"));
+  g_api.draw_idx = reinterpret_cast<decltype(g_api.draw_idx)>(load("recomp_d3d9_draw_idx"));
   g_api.ok = g_api.set_rs && g_api.set_tex && g_api.set_ss && g_api.set_vs && g_api.set_ps &&
              g_api.set_vs_f && g_api.set_ps_f && g_api.set_vs_i && g_api.set_vs_b &&
-             g_api.set_ps_i && g_api.set_ps_b;
+             g_api.set_ps_i && g_api.set_ps_b && g_api.draw_idx;
   return g_api.ok && ResolveRealDev(dev) != 0u;
 }
 
@@ -554,6 +557,43 @@ void f_00404680(Ctx& c) {
   d3d9_fast::WrapSetVSF(dev, start, ptr, count);
   c.eax = 0u;
   c.esp += 20u;
+}
+
+void f_00404400_lifted(Ctx& c);
+void f_00404400(Ctx& c) {
+  const uint32_t dev = Rd32(c.esp + 4u);
+  if (!d3d9_fast::EnsureApiFor(dev)) return f_00404400_lifted(c);
+  const uint32_t prim       = Rd32(c.esp + 8u);
+  const int32_t  base_v     = int32_t(Rd32(c.esp + 12u));
+  const uint32_t min_v      = Rd32(c.esp + 16u);
+  const uint32_t num_v      = Rd32(c.esp + 20u);
+  const uint32_t start_idx  = Rd32(c.esp + 24u);
+  const uint32_t prim_count = Rd32(c.esp + 28u);
+  if (__builtin_expect(dev == d3d9_fast::kRageProxyDev, 1)) {
+    const uint32_t rem = Rd32(d3d9_fast::kRageProxyDev + 0x11B4u);
+    if (__builtin_expect(rem > 7u, 0)) {
+      const uint32_t cur = Rd32(d3d9_fast::kRageProxyDev + 0x11B0u);
+      Wr32(cur, 0x708u);
+      Wr32(cur + 4u,  prim);
+      Wr32(cur + 8u,  uint32_t(base_v));
+      Wr32(cur + 12u, min_v);
+      Wr32(cur + 16u, num_v);
+      Wr32(cur + 20u, start_idx);
+      Wr32(cur + 24u, prim_count);
+      Wr32(d3d9_fast::kRageProxyDev + 0x11B4u, rem - 7u);
+      Wr32(d3d9_fast::kRageProxyDev + 0x11B0u, cur + 0x1Cu);
+      c.eax = 0u;
+      c.esp += 32u;
+      return;
+    }
+    Wr32(d3d9_fast::kRageProxyDev + 0x11B4u, 0u);
+    d3d9_fast::g_api.draw_idx(Rd32(d3d9_fast::kRageProxyDev + 0x11ACu),
+                              prim, base_v, min_v, num_v, start_idx, prim_count);
+  } else {
+    d3d9_fast::g_api.draw_idx(dev, prim, base_v, min_v, num_v, start_idx, prim_count);
+  }
+  c.eax = 0u;
+  c.esp += 32u;
 }
 
 void f_00404B60_lifted(Ctx& c);

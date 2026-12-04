@@ -645,19 +645,21 @@ class Walk:
         elif mn == 'sqrtss':
             E(f'  X{x}.l[0] = U(std::sqrt(F({self.xload(a, o[1])})));')
         elif mn in PS:
-            E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = U(F(X{x}.l[i]) {PS[mn]} F(s.l[i])); }}')
+            fn = {'addps': 'VAddPS', 'subps': 'VSubPS', 'mulps': 'VMulPS', 'divps': 'VDivPS'}[mn]
+            E(f'  {fn}(X{x}, {self.xload(a, o[1], True)});')
         elif mn in ('minps', 'maxps'):
-            E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = F(X{x}.l[i]) {"<" if mn == "minps" else ">"} F(s.l[i]) ? X{x}.l[i] : s.l[i]; }}')
+            fn = 'VMinPS' if mn == 'minps' else 'VMaxPS'
+            E(f'  {fn}(X{x}, {self.xload(a, o[1], True)});')
         elif mn == 'sqrtps':
-            E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = U(std::sqrt(F(s.l[i]))); }}')
+            E(f'  VSqrtPS(X{x}, {self.xload(a, o[1], True)});')
         elif mn in ('andps', 'xorps', 'orps', 'andnps', 'pand', 'por', 'pxor', 'pandn'):
-            op = {'andps': '&', 'pand': '&', 'xorps': '^', 'pxor': '^', 'orps': '|', 'por': '|'}.get(mn)
+            fn = {'andps': 'VAndPS', 'pand': 'VAndPS', 'xorps': 'VXorPS', 'pxor': 'VXorPS', 'orps': 'VOrPS', 'por': 'VOrPS'}.get(mn)
             if xmm(o[1]) == x and mn in ('xorps', 'pxor'):
                 E(f'  X{x} = V{{}};')
-            elif op:
-                E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] {op}= s.l[i]; }}')
+            elif fn:
+                E(f'  {fn}(X{x}, {self.xload(a, o[1], True)});')
             else:
-                E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = ~X{x}.l[i] & s.l[i]; }}')
+                E(f'  VAndNPS(X{x}, {self.xload(a, o[1], True)});')
         elif mn in ('shufps', 'pshufd'):
             k = int(o[2], 0)
             s = self.xload(a, o[1], True)
@@ -679,7 +681,7 @@ class Walk:
         elif mn == 'cvttss2si':
             E(f'  {o[0]} = CvttF2I(F({self.xload(a, o[1])}));')
         elif mn == 'cvtdq2ps':
-            E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = U(float(int32_t(s.l[i]))); }}')
+            E(f'  VCvtDQ2PS(X{x}, {self.xload(a, o[1], True)});')
         elif mn == 'cvttps2dq':
             E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = CvttF2I(F(s.l[i])); }}')
         elif mn == 'cvtps2dq':
@@ -737,11 +739,11 @@ class Walk:
             op = {'addpd': '+', 'subpd': '-', 'mulpd': '*', 'divpd': '/'}[mn]
             E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 2; i++) SetD(X{x}, i, GetD(X{x}, i) {op} GetD(s, i)); }}')
         elif mn in ('andpd', 'xorpd', 'orpd'):
-            op = {'andpd': '&', 'xorpd': '^', 'orpd': '|'}[mn]
+            fn = {'andpd': 'VAndPS', 'xorpd': 'VXorPS', 'orpd': 'VOrPS'}[mn]
             if mn == 'xorpd' and xmm(o[1]) == x:
                 E(f'  X{x} = V{{}};')
             else:
-                E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] {op}= s.l[i]; }}')
+                E(f'  {fn}(X{x}, {self.xload(a, o[1], True)});')
         elif mn in ('unpcklpd', 'unpckhpd'):
             h = 0 if mn == 'unpcklpd' else 2
             E(f'  {{ const V d = X{x}, s = {self.xload(a, o[1], True)}; X{x} = V{{{{d.l[{h}], d.l[{h + 1}], s.l[{h}], s.l[{h + 1}]}}}}; }}')

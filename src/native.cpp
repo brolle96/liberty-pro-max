@@ -35,6 +35,11 @@ const bool g_fast_all_on = [] {
 uint64_t g_disp_lo = 0, g_disp_size = 0;
 const ::recomp::GuestFn* g_disp_table = nullptr;
 
+static void RuntimeDispatch(::recomp::Ctx& c, uint32_t target, uint32_t site) {
+  extern void RealDispatch(::recomp::Ctx&, uint32_t, uint32_t) asm("__ZN6recomp8DispatchERNS_3CtxEjj");
+  RealDispatch(c, target, site);
+}
+
 void DispatchSlowInit(Ctx& c, uint32_t target, uint32_t site) {
   if (!g_disp_table) {
     static bool tried = false;
@@ -58,7 +63,7 @@ void DispatchSlowInit(Ctx& c, uint32_t target, uint32_t site) {
       }
     }
   }
-  ::recomp::Dispatch(c, target, site);
+  RuntimeDispatch(c, target, site);
 }
 
 bool Enabled(uint32_t va) {
@@ -511,7 +516,22 @@ NATIVE(00AEDFE0)
 NATIVE(004E19C0)
 NATIVE(0061DBB0)
 NATIVE(00518A20)
-NATIVE(006240F0)
+// rage::scrThread::Run (006240F0), as NATIVE(006240F0), and it notes the
+// thread of the always-running "main" script for the chase benchmark
+// (bench.cpp), whose natives need a script thread as the calling one.
+uint32_t g_chase_main_thread = 0;
+void f_006240F0_lifted(Ctx& c);
+void f_006240F0(Ctx& c) {
+  static const bool on = native::On() && native::Enabled(0x006240F0);
+  if (c.ecx) {
+    const char* name = reinterpret_cast<const char*>(GPtr(c.ecx + 0x70));
+    if (std::strncmp(name, "main", 5) == 0) g_chase_main_thread = c.ecx;
+  }
+  if (native::Use(c, on, Native_006240F0_x87))
+    Native_006240F0(c);
+  else
+    f_006240F0_lifted(c);
+}
 NATIVE(00588160)
 NATIVE(00907640)
 NATIVE(00413680)
@@ -1149,8 +1169,6 @@ NATIVE(00CF5620)
 NATIVE(00CF72E0)
 NATIVE(00CF931C)
 
-#include "quat_pack.inc"
-
 #define PTX_NATIVE(VA)                                                  \
   void f_##VA##_lifted(Ctx& c);                                         \
   void f_##VA(Ctx& c) {                                                 \
@@ -1172,5 +1190,6 @@ PTX_NATIVE(006941A0)
 // PTX_NATIVE(006AC9C0)
 
 #include "d3d9_fast.inc"
+#include "fast_hotloops.inc"
 
 }  // namespace recomp::gen
