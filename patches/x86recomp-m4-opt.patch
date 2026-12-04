@@ -1,0 +1,1260 @@
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index 625b8e5..3a27d8a 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -31,6 +31,7 @@
+ #include "runtime/log.h"
+ #include "runtime/platform.h"
+ #include "runtime/runtime.h"
++#include "runtime/watchdog.h"
+ 
+ namespace recomp {
+ 
+@@ -240,7 +241,7 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+     return;  // filled: retry the faulting instruction
+   platform::FaultContext fc = platform::ReadFaultContext(uc);
+   if (guest32 && CurrentThread() &&
+-      t_fault_depth < kMaxFaultDepth && hle::t_hle_depth == 0) {
++      t_fault_depth < kMaxFaultDepth && CurrentHleTls()->depth == 0) {
+     ++t_fault_depth;
+     bool cont;
+     if constexpr (platform::kThrowThroughSignalFrames) {
+@@ -371,6 +372,12 @@ void InitDispatch() {
+   }
+ }
+ 
++extern "C" void recomp_get_exe_dispatch(uint64_t* lo, uint64_t* size, const GuestFn** table) {
++  *lo = g_exe.lo;
++  *size = g_exe.size;
++  *table = g_exe.table.data();
++}
++
+ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
+   const CodeRange* r = &g_exe;
+   if (target - r->lo >= r->size) {
+diff --git a/src/runtime/gfx/metal_device.mm b/src/runtime/gfx/metal_device.mm
+index f49f450..7ccb68c 100644
+--- a/src/runtime/gfx/metal_device.mm
++++ b/src/runtime/gfx/metal_device.mm
+@@ -694,6 +694,9 @@ bool Init() {
+       // RECOMP_PASS_LOADS=0: every render pass attaches the depth buffer
+       // bound, loaded and stored, as before (BareDraw). =2, for measuring
+       // only: also left out of passes on the game's textures (BareTargets).
++      // RECOMP_COLOR_DONT_CARE=0: disable MTLLoadActionDontCare on verified fullscreen quads.
++      const char* cdc = std::getenv("RECOMP_COLOR_DONT_CARE");
++      color_dont_care_ = !(cdc && *cdc == '0');
+       const char* pass_loads = std::getenv("RECOMP_PASS_LOADS");
+       pass_loads_ = !pass_loads ? 1 : *pass_loads == '0' ? 0 : *pass_loads == '2' ? 2 : 1;
+       if (pass_loads_ != 1)
+@@ -1210,6 +1213,7 @@ void DestroyTexture(TextureId tid) override {
+       if (e.tex == tid) e = {}, bound = true;
+     if (const DepthId z = it->second.depth) {  // a depth texture: its depth entry too
+       if (current_depth_ == z) current_depth_ = 0, bound = true;
++      if (z < depth_at_.size()) depth_at_[z] = nullptr;
+       depths_.erase(z);
+     }
+     if (bound) BindTarget();
+@@ -1281,7 +1285,7 @@ DepthId CreateDepth(int w, int h, Format fmt) override {
+     if (!d.tex) return 0;
+     if (perf_) pc_.depths++;
+     DepthId did = next_id_++;
+-    depths_[did] = d;
++    AddDepth(did, d);
+     return did;
+   }
+ 
+@@ -1303,7 +1307,7 @@ TextureId CreateDepthTexture(int w, int h, DepthId* depth) override {
+     t.h = h;
+     t.fmt = Format::D24S8;
+     t.depth = next_id_++;
+-    depths_[t.depth] = d;
++    AddDepth(t.depth, d);
+     TextureId tid = NewTexId();
+     AddTex(tid, t);
+     *depth = t.depth;
+@@ -1319,6 +1323,7 @@ void DestroyDepth(DepthId did) override {
+       BindTarget();
+     }
+     Keep(it->second.tex);
++    if (did < depth_at_.size()) depth_at_[did] = nullptr;
+     depths_.erase(it);
+   }
+ 
+@@ -2302,6 +2307,17 @@ ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture) {
+       sh.float_regs = prog.float_regs;
+       sh.position_matrix = prog.position_matrix;
+       sh.position_note = prog.position_note;
++      if (prog.stage == hlsl::Stage::Vertex && prog.float_regs == 0 && sh.pos_slot == 0 &&
++          prog.glsl.find("gl_Position = r_position(r_o[0]);") != std::string::npos &&
++          prog.glsl.find("r_o[0] = r_va;") != std::string::npos) {
++        if (prog.glsl.find("r_dc0 = vec4(uintBitsToFloat(0x3F800000u), uintBitsToFloat(0x00000000u), uintBitsToFloat(0x00000000u), uintBitsToFloat(0x00000000u));") != std::string::npos &&
++            prog.glsl.find("r_v[0].xyzx * r_dc0.xxxy + r_dc0.yyyx") != std::string::npos) {
++          sh.fs_pos = FullscreenPos::Ndc;
++        } else if (prog.glsl.find("r_dc0 = vec4(uintBitsToFloat(0x40000000u), uintBitsToFloat(0x00000000u), uintBitsToFloat(0xBF800000u), uintBitsToFloat(0x3F800000u));") != std::string::npos &&
++                   prog.glsl.find("r_v[0].xyxx * r_dc0.xxyy + r_dc0.zzyw") != std::string::npos) {
++          sh.fs_pos = FullscreenPos::Unit01;
++        }
++      }
+       sh.float_reads = prog.float_reads;
+       sh.rel_const_base = prog.rel_const_base;
+       for (size_t i = 0; i < prog.inputs.size(); i++) {
+@@ -2397,7 +2413,7 @@ ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture) {
+           return CaptureFailed(hash, c.error_stage, c.error_log.c_str());
+       }
+       ShaderId sid = next_id_++;
+-      shaders_[sid] = sh;
++      AddShader(sid, sh);
+       sid_by_hash_[sh.hash] = sid;
+       if (shared) {
+         const Shader& t = shaders_.at(twin);
+@@ -2797,6 +2813,7 @@ void DestroyShader(ShaderId sid) override {
+     if (!it->second.fn && waiters_.Remove(it->second.hash, sid)) shader_jobs_.Remove(it->second.hash);
+     auto h = sid_by_hash_.find(it->second.hash);
+     if (h != sid_by_hash_.end() && h->second == sid) sid_by_hash_.erase(h);
++    if (sid < shader_at_.size()) shader_at_[sid] = nullptr;
+     shaders_.erase(it);
+     bound_.pipe_set = false;
+     {
+@@ -2849,10 +2866,11 @@ void DrawShader(const ShaderDraw& d) override {
+ 
+   void RecordDraw(const ShaderDraw& d) {
+     EnsureTarget();
+-    auto vit = shaders_.find(d.vs), pit = shaders_.find(d.ps);
+-    if (vit == shaders_.end() || pit == shaders_.end()) return;
+-    const Shader& vs = vit->second;
+-    const Shader& ps = pit->second;
++    Shader* vsp = FindShader(d.vs);
++    Shader* psp = FindShader(d.ps);
++    if (!vsp || !psp) return;
++    const Shader& vs = *vsp;
++    const Shader& ps = *psp;
+     // The device's own lighting of the local lights (MlAt): the G-buffer
+     // noted; before the first volume, lit; the volumes left out with Only.
+     if (ps.light_volume_on) {
+@@ -2892,7 +2910,7 @@ void RecordDraw(const ShaderDraw& d) {
+     // The lit scene's guides at the lighting, its denoise before the
+     // post-processing reads it (compute work, as the traces).
+     if (dn_on_ && (ps.denoise_guides || ps.denoise_input)) DenoiseAt(d, ps);
+-    ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, pit->second, vs.varyings) : d.ps;
++    ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, *psp, vs.varyings) : d.ps;
+     // Whether the draw needs the pass's depth buffer attached (BareDraw): it
+     // tests or writes depth or stencil, or its pixel shader may have ray
+     // queries. One that does not goes into a pass opened without the
+@@ -2904,7 +2922,7 @@ void RecordDraw(const ShaderDraw& d) {
+     // Compiled when first drawn (EnsureShader); of the pixel shader, only
+     // the variant drawn (whose compile settles whether it has the ray
+     // queries).
+-    const Shader& drawn_ps = ps_id == d.ps ? ps : shaders_.at(ps_id);
++    const Shader& drawn_ps = ps_id == d.ps ? ps : *FindShader(ps_id);
+     if (!vs.fn) EnsureShader(d.vs);
+     if (!drawn_ps.fn) EnsureShader(ps_id);
+     // One tracing its reflections itself (the shader drawn has the ray
+@@ -2934,14 +2952,18 @@ void RecordDraw(const ShaderDraw& d) {
+     if (enc_open_ && pass_bare_ && !bare) BareSplit();
+     const bool opens = !enc_open_;
+     const bool cleared = (clear_flags_ & 1) != 0;
++    const bool clc = opens && !cleared && ColorLoadCandidate(ps, tri, count, depth_draw);
++    const bool dc_color = clc && color_dont_care_ && FullTargetQuad(d, vs, n);
+     bare_next_ = bare;
++    dont_care_color_next_ = dc_color;
+     open_ps_ = d.ps;
+     const bool begun = BeginDraw();
+     bare_next_ = false;
++    dont_care_color_next_ = false;
+     open_ps_ = 0;
+     if (!begun) return;
+     if (keeps_depth) pass_depth_used_ = true;
+-    if (opens && !cleared && perf_ && ColorLoadCandidate(ps, tri, count, depth_draw)) pc_.color_candidates++;
++    if (clc && !dc_color && perf_) pc_.color_candidates++;
+     if (pass_.scene && !pass_.low) frame_scene_ = true;
+     // Jittered for the temporal upscaler: the scene's geometry, with the
+     // decals and posters on it (MetalJitteredDraw), not full-target quads.
+@@ -3237,7 +3259,7 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
+     st.clip_mask[0] = int32_t(rs_[152] & 0x3F);
+     if (st.clip_mask[0]) std::memcpy(st.clip, clip_planes_, sizeof st.clip);
+     for (uint32_t r = 0; r < vs.samplers && r < 4; r++)
+-      if (const Tex* t = FindTex(d.textures[16 + r]); t && t->depth && ReversedDepth(t->tex.pixelFormat))
++      if (const Tex* t = FindTex(d.textures[16 + r]); t && t->reversed_depth)
+         st.clip_mask[2] |= int32_t(1u << r);
+     st.clip_mask[1] = pass_.reversed ? 1 : 0;
+     st.depth[2] = clip_bias_;
+@@ -3248,9 +3270,9 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
+     }
+     WProjection p;
+     if (!PerspectiveOf(d.vs_float + wvp_reg_, &p)) return;
+-    auto dit = depths_.find(pass_.depth_id);
+-    if (dit == depths_.end()) return;
+-    WDepth& wd = dit->second.wd;
++    Depth* dep = FindDepth(pass_.depth_id);
++    if (!dep) return;
++    WDepth& wd = dep->wd;
+     // The first after a clear: the game's planes, where it knows them.
+     WProjection exact;
+     float n, f;
+@@ -6332,6 +6354,7 @@ void DenoiseEndFrame() {
+     bool rt = false;
+     bool cube = false;
+     DepthId depth = 0;  // CreateDepthTexture: the depth buffer sharing `tex`
++    bool reversed_depth = false;  // cached: depth && ReversedDepth(tex.pixelFormat)
+     uint64_t used = 0;  // the last frame (serial_) that drew with or into it
+     bool opaque = false;  // alpha read as 1: X8R8G8B8 data uploaded as is
+     // The least alpha its uploaded texels read as (MinAlpha), and whether
+@@ -6367,9 +6390,35 @@ TextureId NewTexId() {
+   }
+   void AddTex(TextureId tid, const Tex& t) {
+     Tex& e = textures_[tid] = t;
++    e.reversed_depth = e.depth && e.tex && ReversedDepth(e.tex.pixelFormat);
+     if (tex_at_.size() <= tid) tex_at_.resize(size_t(tid) + 1);
+     tex_at_[tid] = &e;
+   }
++  Shader* FindShader(ShaderId sid) {
++    if (__builtin_expect(sid < shader_at_.size(), 1)) return shader_at_[sid];
++    auto it = shaders_.find(sid);
++    return it != shaders_.end() ? &it->second : nullptr;
++  }
++  void AddShader(ShaderId sid, const Shader& s) {
++    Shader& e = shaders_[sid] = s;
++    if (sid < kClearVs) {
++      if (shader_at_.size() <= sid) shader_at_.resize(size_t(sid) + 1, nullptr);
++      shader_at_[sid] = &e;
++    }
++  }
++  Depth* FindDepth(DepthId did) {
++    if (__builtin_expect(did < depth_at_.size(), 1)) return depth_at_[did];
++    auto it = depths_.find(did);
++    return it != depths_.end() ? &it->second : nullptr;
++  }
++  void AddDepth(DepthId did, const Depth& d) {
++    Depth& e = depths_[did] = d;
++    if (did < kClearVs) {
++      if (depth_at_.size() <= did) depth_at_.resize(size_t(did) + 1, nullptr);
++      depth_at_[did] = &e;
++    }
++  }
++  enum class FullscreenPos : uint8_t { None = 0, Ndc, Unit01 };
+   struct Shader {
+     id<MTLFunction> fn = nil;
+     hlsl::Stage stage = hlsl::Stage::Vertex;
+@@ -6381,6 +6430,7 @@ void AddTex(TextureId tid, const Tex& t) {
+     int position_matrix = -1;  // hlsl::Program's, vertex shaders
+     std::string position_note;
+     int pos_slot = -1;   // vertex shaders: the input slot of POSITION0 (-1: none)
++    FullscreenPos fs_pos = FullscreenPos::None;  // verified passthrough fullscreen-quad VS
+     bool blend = false;  // vertex shaders: blend weights or indices among the inputs
+     // Vertex shaders: the input slots of TEXCOORD0-7 and COLOR0 (-1: none);
+     // while ray tracing is on, the varying lanes moved from inputs
+@@ -6573,8 +6623,16 @@ bool Same(const Pass& o) const {
+     uint8_t* cpu;
+   };
+   // A command buffer's per-draw memory: chunks used in turn.
++  // Cached length & contents pointer avoid ObjC message sends + ARC retain/release on every Alloc().
++  struct ArenaChunk {
++    id<MTLBuffer> buf = nil;
++    size_t len = 0;
++    uint8_t* cpu = nullptr;
++    ArenaChunk() = default;
++    explicit ArenaChunk(id<MTLBuffer> b) : buf(b), len(b.length), cpu(static_cast<uint8_t*>(b.contents)) {}
++  };
+   struct Arena {
+-    std::vector<id<MTLBuffer>> chunks;
++    std::vector<ArenaChunk> chunks;
+     size_t chunk = 0, used = 0;
+   };
+   struct Read {
+@@ -6744,26 +6802,25 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+     const int mask_reg = RtShadowSampler(ps.shadow_claimed, ps.shadow.mask_sampler, rt_mask_ != nil);
+     const int refl_reg = RtShadowSampler(ps.reflection_claimed, ps.reflection.output_sampler, rt_refl_ != nil);
+     const int ao_reg = ps.ray_occlusion && rt_ao_ ? int(ps.occlusion.occlusion_sampler) : -1;
+-    for (uint32_t r = 0; r < ps.samplers; r++)
+-      if (const Tex* t = FindTex(d.textures[r]); int(r) != mask_reg && int(r) != refl_reg && int(r) != ao_reg && t &&
+-                                                 t->depth && ReversedDepth(t->tex.pixelFormat))
++    Tex* ps_tex[16];
++    const uint32_t ps_n = std::min<uint32_t>(ps.samplers, 16u);
++    for (uint32_t r = 0; r < ps_n; r++) {
++      Tex* t = FindTex(d.textures[r]);
++      ps_tex[r] = t;
++      if (t && t->reversed_depth && int(r) != mask_reg && int(r) != refl_reg && int(r) != ao_reg)
+         pst.alpha[2] |= int32_t(1u << r);
++    }
+     const float lod_bias = jitter_draw_ && upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
+-    for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
++    if (d.sampler_states) {
++      const uint32_t bn = lod_bias != 0.0f ? 16u : ps_n;
++      for (uint32_t r = 0; r < bn; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
++    }
+     pst.vscale[0] = 1.0f / pass_.sx;
+     pst.vscale[1] = 1.0f / pass_.sy;
+     Uniform(5, &pst, sizeof pst);
+ 
+-    // Samplers: pixel 0-15, then vertex 0-3.
+-    for (uint32_t r = 0; r < 20; r++) {
+-      const bool vertex = r >= 16;
+-      const Shader& sh = vertex ? vs : ps;
+-      const uint32_t reg = vertex ? r - 16 : r;
+-      if (reg >= sh.samplers) continue;
++    auto bind_sampler = [&](bool vertex, uint32_t reg, uint32_t r, const Shader& sh, Tex* t) {
+       if (!vertex && (int(reg) == mask_reg || int(reg) == refl_reg || int(reg) == ao_reg)) {
+-        // The mask, the reflections: at the pixel drawn (their size the
+-        // depth's, whose texels the draw's coordinates fall on), nearest;
+-        // the occlusion (half the size) linear.
+         SamplerKey k{};
+         k.mip = 0xFF;
+         k.u = k.v = k.w = uint8_t(MTLSamplerAddressModeClampToEdge);
+@@ -6774,24 +6831,19 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+                           : int(reg) == ao_reg ? rt_ao_
+                                                : rt_refl_,
+                           Sampler(k));
+-        continue;
++        return;
+       }
+       const hlsl::ParamType want = sh.sampler_type[reg];
+-      // Unretained: textures and samplers outlive the draw (their tables
+-      // hold them; command buffers retain what they use).
+       __unsafe_unretained id<MTLTexture> tex = want == hlsl::ParamType::SamplerCube ? dummy_cube_
+                            : want == hlsl::ParamType::Sampler3D ? dummy_3d_
+                                                                 : dummy_2d_;
+-      Tex* t = FindTex(d.textures[r]);
+-      bool reversed = false;  // a reversed depth texture: its border colour mirrored
++      bool reversed = false;
+       if (t && t->cube == (want == hlsl::ParamType::SamplerCube) &&
+           want != hlsl::ParamType::Sampler3D) {
+         tex = t->tex;
+         t->used = serial_;
+-        reversed = t->depth && ReversedDepth(tex.pixelFormat);
++        reversed = t->reversed_depth;
+       }
+-      // The sampler made from the row last time, while the row's change
+-      // counter has not moved.
+       const uint32_t* row = d.sampler_states ? d.sampler_states[r] : nullptr;
+       const uint64_t version = d.sampler_versions ? d.sampler_versions[r] : 0;
+       SlotSampler& cached = slot_sampler_[r];
+@@ -6800,21 +6852,18 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+       const bool nearest = pass_.scaled && Attached(tex);
+       if (nearest || reversed) {
+         SamplerKey k = D3D9Sampler(row);
+-        // A target the pass draws to, read at the pixel being drawn (the
+-        // game's lighting reads its accumulation and depth so): at the
+-        // internal resolution the game's coordinates fall off the texel
+-        // centres, and linear filtering then reads the neighbours, which
+-        // across a GPU tile's edge another tile may be writing (NaN rows
+-        // and columns on a 32-pixel grid). Nearest, as at full size.
+         if (nearest) k.min = k.mag = uint8_t(MTLSamplerMinMagFilterNearest);
+-        // Read as 1 - rgb (R_DEPTH_TEX): the border's black and white
+-        // swapped, so it reads as D3D9's.
+         if (reversed) k.border = ReversedDepthBorder(k.border);
+         TextureAndSampler(vertex, reg, tex, Sampler(k));
+-        continue;
++        return;
+       }
+       TextureAndSampler(vertex, reg, tex, cached.smp);
+-    }
++    };
++
++    // Samplers: pixel 0..ps_n-1, then vertex 0..vs_n-1.
++    for (uint32_t r = 0; r < ps_n; r++) bind_sampler(false, r, r, ps, ps_tex[r]);
++    const uint32_t vs_n = std::min<uint32_t>(vs.samplers, 4u);
++    for (uint32_t reg = 0; reg < vs_n; reg++) bind_sampler(true, reg, 16u + reg, vs, FindTex(d.textures[16u + reg]));
+     if (rt_fwd_bind_) BindForward();
+   }
+ 
+@@ -7018,7 +7067,7 @@ void WarnUnsupportedShaderState() {
+     for (const auto& [id, d] : depths_)
+       if (d.tex) depth += d.tex.allocatedSize;
+     for (const Arena& a : arenas_)
+-      for (id<MTLBuffer> b : a.chunks) draw += b.length;
++      for (const ArenaChunk& c : a.chunks) draw += c.len;
+     char buf[224];
+     std::snprintf(buf, sizeof buf, "textures %llu MB (%zu), targets %llu MB, depth %llu MB, draw data %llu MB",
+                   (unsigned long long)(tex >> 20), textures_.size(), (unsigned long long)(rt >> 20),
+@@ -7117,7 +7166,7 @@ void BeginFrame() {
+     // texture uploads: hundreds of MB, several times that with DXT decoded)
+     // does not keep it. Two standard chunks stay; bigger ones go.
+     Arena& arena = arenas_[slot_];
+-    std::erase_if(arena.chunks, [](id<MTLBuffer> b) { return b.length > kChunk; });
++    std::erase_if(arena.chunks, [](const ArenaChunk& c) { return c.len > kChunk; });
+     if (arena.chunks.size() > kKeptChunks) arena.chunks.resize(kKeptChunks);
+     arena.chunk = arena.used = 0;
+     serial_++;
+@@ -7202,8 +7251,8 @@ void EndFrame() {
+     const Arena& a = arenas_[slot_];
+     size_t used = a.used, capacity = 0;
+     for (size_t i = 0; i < a.chunks.size(); i++) {
+-      capacity += a.chunks[i].length;
+-      if (i < a.chunk) used += a.chunks[i].length;
++      capacity += a.chunks[i].len;
++      if (i < a.chunk) used += a.chunks[i].len;
+     }
+     if (used * 4 > capacity * 3) {
+       bool none;
+@@ -7365,13 +7414,13 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+     Arena& a = arenas_[slot_];
+     for (;;) {
+       if (a.chunk < a.chunks.size()) {
+-        id<MTLBuffer> b = a.chunks[a.chunk];
++        ArenaChunk& ch = a.chunks[a.chunk];
+         size_t off = (a.used + align - 1) & ~(align - 1);
+-        if (off + bytes <= b.length) {
++        if (__builtin_expect(off + bytes <= ch.len, 1)) {
+           a.used = off + bytes;
+-          return {b, off, static_cast<uint8_t*>(b.contents) + off};
++          return {ch.buf, off, ch.cpu + off};
+         }
+-        if (a.used == 0 && bytes > b.length) {  // too small for this one: replace it
++        if (a.used == 0 && bytes > ch.len) {  // too small for this one: replace it
+           if (perf_) {
+             pc_.arena_buffers++;
+             pc_.arena_bytes += std::max(bytes, kChunk);
+@@ -7383,8 +7432,8 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+             if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
+             return {nil, 0, nullptr};
+           }
+-          Keep(a.chunks[a.chunk]);
+-          a.chunks[a.chunk] = big;
++          Keep(ch.buf);
++          ch = ArenaChunk(big);
+           continue;
+         }
+         a.chunk++;
+@@ -7393,7 +7442,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+       }
+       if (id<MTLBuffer> ready = bytes <= kChunk ? TakeSpareChunk() : nil) {
+         if (perf_) pc_.arena_ahead++;
+-        a.chunks.push_back(ready);
++        a.chunks.emplace_back(ready);
+         continue;
+       }
+       if (perf_) {
+@@ -7407,7 +7456,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+         if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
+         return {nil, 0, nullptr};
+       }
+-      a.chunks.push_back(fresh);
++      a.chunks.emplace_back(fresh);
+     }
+   }
+ 
+@@ -7672,6 +7721,68 @@ bool ColorLoadCandidate(const Shader& ps, bool tri, uint32_t count, bool depth_d
+            int(viewport_.height) >= pass_.h;
+   }
+ 
++  // Mathematically verifies that a 2-triangle draw with a verified passthrough
++  // vertex shader covers 100% of [-1, 1] x [-1, 1] NDC with no back-face culling.
++  bool FullTargetQuad(const ShaderDraw& d, const Shader& vs, uint32_t n) const {
++    if (vs.fs_pos == FullscreenPos::None || d.primitives != 2 || (d.prim != 4 && d.prim != 5)) return false;
++    if (vs.pos_slot != 0 || d.input_count == 0) return false;
++    const VertexInput& in = d.inputs[0];
++    if (in.stream >= 16 || (in.type != 1 && in.type != 2 && in.type != 3)) return false;
++    const VertexStream& st = d.streams[in.stream];
++    if (!st.data || st.stride < in.offset + 8) return false;
++    const uint8_t* base = static_cast<const uint8_t*>(st.data);
++    float px[6], py[6];
++    auto fetch = [&](uint32_t slot, uint32_t vi) -> bool {
++      uint32_t idx = vi;
++      if (d.indices) {
++        idx = d.index_size == 4 ? static_cast<const uint32_t*>(d.indices)[vi]
++                                : static_cast<const uint16_t*>(d.indices)[vi];
++      }
++      const int32_t v = int32_t(idx) + d.base_vertex;
++      if (v < 0) return false;
++      float xy[2];
++      std::memcpy(xy, base + size_t(v) * st.stride + in.offset, sizeof xy);
++      if (vs.fs_pos == FullscreenPos::Unit01) {
++        xy[0] = xy[0] * 2.0f - 1.0f;
++        xy[1] = xy[1] * 2.0f - 1.0f;
++      }
++      px[slot] = xy[0];
++      py[slot] = xy[1];
++      return true;
++    };
++    if (d.prim == 4) {
++      if (n < 6) return false;
++      for (uint32_t i = 0; i < 6; i++) if (!fetch(i, i)) return false;
++    } else {
++      if (n < 4) return false;
++      if (!fetch(0, 0) || !fetch(1, 1) || !fetch(2, 2)) return false;
++      if (!fetch(3, 2) || !fetch(4, 1) || !fetch(5, 3)) return false;
++    }
++    uint32_t corners = 0;
++    for (int i = 0; i < 6; i++) {
++      const float x = px[i], y = py[i];
++      if (!(std::fabs(x) >= 0.999f && std::fabs(y) >= 0.999f)) return false;
++      const uint32_t bit = ((x > 0.0f) ? 1u : 0u) | ((y > 0.0f) ? 2u : 0u);
++      corners |= 1u << bit;
++    }
++    if (corners != 0xFu) return false;
++    // Signed 2*area for each triangle in NDC (each half of [-1,1]^2 has |cross| >= 4.0)
++    const float c0 = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
++    const float c1 = (px[4] - px[3]) * (py[5] - py[3]) - (py[4] - py[3]) * (px[5] - px[3]);
++    if (std::fabs(c0) < 3.99f || std::fabs(c1) < 3.99f) return false;
++    // Distinct halves (centroids must differ)
++    const float cx0 = px[0] + px[1] + px[2], cy0 = py[0] + py[1] + py[2];
++    const float cx1 = px[3] + px[4] + px[5], cy1 = py[3] + py[4] + py[5];
++    if (std::fabs(cx0 - cx1) + std::fabs(cy0 - cy1) < 0.5f) return false;
++    // Cull check: D3DCULL_NONE(1) always passes; in D3D9 NDC Y-up (flipped to Metal Y-down),
++    // front-facing CW-on-screen triangles have positive cross > +3.99 (D3DCULL_CCW=3 keeps CW).
++    const uint32_t cull = rs_[22];
++    if (cull == 1) return true;
++    if (cull == 3) return c0 > 3.99f && c1 > 3.99f;
++    if (cull == 2) return c0 < -3.99f && c1 < -3.99f;
++    return false;
++  }
++
+   void SetPass(const Pass& p) {
+     if (p.Same(pass_) && p.targets == pass_.targets) return;
+     end_why_ = PassWhy::Target;
+@@ -7717,6 +7828,7 @@ void EndEncoders() {
+     __unsafe_unretained id<MTLTexture> depth;  // nil too for a bare pass (BareDraw)
+     bool stencil;
+     uint32_t clear;
++    bool dont_care_color;
+     MTLClearColor clear_color;
+     double clear_depth;
+     uint8_t clear_stencil;
+@@ -7797,6 +7909,7 @@ void BeginPassEncoder() {
+     pd.tag[1] = TexTag(now_depth);
+     pd.stencil = pass_.stencil;
+     pd.clear = clear_flags_;
++    pd.dont_care_color = dont_care_color_next_ && !ml_into && !(clear_flags_ & 1);
+     pd.clear_color = clear_color_;
+     pd.clear_depth = clear_depth_;
+     pd.clear_stencil = clear_stencil_;
+@@ -7810,7 +7923,9 @@ void BeginPassEncoder() {
+         a.texture = pd.color[i];
+         a.level = NSUInteger(pd.level[i]);
+         // A clear clears every target, as D3D9's does.
+-        a.loadAction = (pd.clear & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
++        a.loadAction = (pd.clear & 1)       ? MTLLoadActionClear
++                       : pd.dont_care_color ? MTLLoadActionDontCare
++                                            : MTLLoadActionLoad;
+         a.clearColor = pd.clear_color;
+         a.storeAction = MTLStoreActionStore;
+       }
+@@ -8522,7 +8637,10 @@ void VertexBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off) {
+     if (bound_.vbuf[index] == p) {
+       if (bound_.voff[index] != off) Rec([this, off, i] { [enc_ setVertexBufferOffset:off atIndex:i]; });
+     } else {
+-      Rec([this, b, off, i] { [enc_ setVertexBuffer:b offset:off atIndex:i]; });
++      Rec([this, p, off, i] {
++        __unsafe_unretained id<MTLBuffer> mb = (__bridge id<MTLBuffer>)p;
++        [enc_ setVertexBuffer:mb offset:off atIndex:i];
++      });
+     }
+     bound_.vbuf[index] = p;
+     bound_.voff[index] = off;
+@@ -8534,7 +8652,10 @@ void FragmentBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off)
+     if (bound_.fbuf[index] == p) {
+       if (bound_.foff[index] != off) Rec([this, off, i] { [enc_ setFragmentBufferOffset:off atIndex:i]; });
+     } else {
+-      Rec([this, b, off, i] { [enc_ setFragmentBuffer:b offset:off atIndex:i]; });
++      Rec([this, p, off, i] {
++        __unsafe_unretained id<MTLBuffer> mb = (__bridge id<MTLBuffer>)p;
++        [enc_ setFragmentBuffer:mb offset:off atIndex:i];
++      });
+     }
+     bound_.fbuf[index] = p;
+     bound_.foff[index] = off;
+@@ -8587,16 +8708,18 @@ void TextureAndSampler(bool vertex, uint32_t reg, __unsafe_unretained id<MTLText
+     void*& bt = vertex ? bound_.vtex[reg] : bound_.ftex[reg];
+     void*& bs = vertex ? bound_.vsmp[reg] : bound_.fsmp[reg];
+     if (bt != tp) {
+-      Rec([this, vertex, t, reg] {
+-        if (vertex) [enc_ setVertexTexture:t atIndex:reg];
+-        else [enc_ setFragmentTexture:t atIndex:reg];
++      Rec([this, vertex, tp, reg] {
++        __unsafe_unretained id<MTLTexture> tex = (__bridge id<MTLTexture>)tp;
++        if (vertex) [enc_ setVertexTexture:tex atIndex:reg];
++        else [enc_ setFragmentTexture:tex atIndex:reg];
+       });
+       bt = tp;
+     }
+     if (bs != sp) {
+-      Rec([this, vertex, s, reg] {
+-        if (vertex) [enc_ setVertexSamplerState:s atIndex:reg];
+-        else [enc_ setFragmentSamplerState:s atIndex:reg];
++      Rec([this, vertex, sp, reg] {
++        __unsafe_unretained id<MTLSamplerState> smp = (__bridge id<MTLSamplerState>)sp;
++        if (vertex) [enc_ setVertexSamplerState:smp atIndex:reg];
++        else [enc_ setFragmentSamplerState:smp atIndex:reg];
+       });
+       bs = sp;
+     }
+@@ -9652,6 +9775,7 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
+   // to kBareAfter, or kPassNeedsDepth).
+   int pass_loads_ = 1;
+   bool pass_bare_ = false, bare_next_ = false;
++  bool color_dont_care_ = true, dont_care_color_next_ = false;
+   ShaderId open_ps_ = 0;
+   uint64_t pass_sig_ = 0;
+   bool pass_has_depth_ = false, pass_depth_used_ = false;
+@@ -9997,6 +10121,8 @@ void StopDisplayLink() {
+   std::vector<TextureId> free_tex_ids_;
+   std::unordered_map<DepthId, Depth> depths_;
+   std::unordered_map<ShaderId, Shader> shaders_;
++  std::vector<Shader*> shader_at_;
++  std::vector<Depth*> depth_at_;
+   uint32_t next_id_ = 1;
+   TextureId current_color_ = 0;
+   int current_level_ = 0;
+diff --git a/src/runtime/guest_memory.h b/src/runtime/guest_memory.h
+index 81bd1ce..e7f70e8 100644
+--- a/src/runtime/guest_memory.h
++++ b/src/runtime/guest_memory.h
+@@ -37,6 +37,9 @@ class GuestMemory {
+   // may not even be host-writable, e.g. an unmapped file view).
+   void Decommit(gaddr va, uint64_t size, bool zero = true);
+   bool IsCommitted(gaddr va) const;
++  inline bool IsCommittedFast(gaddr va) const {
++    return va < size_ && (pages_[va >> 12] & kCommitted) != 0;
++  }
+   Prot QueryProt(gaddr va) const;
+ 
+   uint8_t* base() const { return base_; }
+diff --git a/src/runtime/hle/com.cpp b/src/runtime/hle/com.cpp
+index e86689e..0bd764a 100644
+--- a/src/runtime/hle/com.cpp
++++ b/src/runtime/hle/com.cpp
+@@ -12,22 +12,17 @@ namespace recomp::com {
+ 
+ namespace {
+ 
+-constexpr uint32_t kMagic = 0x4D4F4352;  // 'RCOM'
+-
+ std::recursive_mutex g_mu;
+ std::map<std::string, uint32_t> g_vtables;
+ std::map<uint32_t, std::shared_ptr<Object>> g_objects;  // by guest pointer
+ std::vector<std::pair<guest::GUID, CreateFn>> g_classes;
+ 
+-// Published objects by slot (the guest block's +12), read without the
+-// lock; slots are reused after their object is released.
+-constexpr uint32_t kSlots = 1u << 20;
+-std::atomic<Object*> g_slot[kSlots];
+ std::vector<uint32_t> g_free_slots;
+ uint32_t g_next_slot = 1;  // 0: none
+ 
+ }  // namespace
+ 
++std::atomic<Object*> g_slot[kSlotCount];
+ std::atomic<uint32_t> g_generation{0};
+ 
+ uint32_t Vtable(const char* dll, const char* iface,
+@@ -54,7 +49,7 @@ uint32_t Publish(std::shared_ptr<Object> obj, uint32_t vtable) {
+   if (!g_free_slots.empty()) {
+     slot = g_free_slots.back();
+     g_free_slots.pop_back();
+-  } else if (g_next_slot < kSlots) {
++  } else if (g_next_slot < kSlotCount) {
+     slot = g_next_slot++;
+   }
+   Wr32(p + 12, slot);
+@@ -64,9 +59,9 @@ uint32_t Publish(std::shared_ptr<Object> obj, uint32_t vtable) {
+ }
+ 
+ Object* Find(uint32_t guest) {
+-  if (!guest || !g_proc->mem.IsCommitted(guest) || Rd32(guest + 4) != kMagic) return nullptr;
++  if (!guest || !g_proc->mem.IsCommittedFast(guest) || Rd32(guest + 4) != kMagic) return nullptr;
+   const uint32_t slot = Rd32(guest + 12);
+-  if (!slot || slot >= kSlots) return Lookup(guest).get();  // published without a slot
++  if (!slot || slot >= kSlotCount) return Lookup(guest).get();  // published without a slot
+   Object* o = g_slot[slot].load(std::memory_order_acquire);
+   return o && o->guest == guest ? o : nullptr;
+ }
+@@ -105,7 +100,7 @@ uint32_t Release(uint32_t guest) {
+       dead = it->second;
+       g_objects.erase(it);
+       const uint32_t slot = Rd32(guest + 12);
+-      if (slot && slot < kSlots && g_slot[slot].load() == dead.get()) {
++      if (slot && slot < kSlotCount && g_slot[slot].load() == dead.get()) {
+         g_slot[slot].store(nullptr, std::memory_order_release);
+         g_free_slots.push_back(slot);
+       }
+@@ -120,10 +115,7 @@ uint32_t Release(uint32_t guest) {
+ }
+ 
+ void ReleaseHeld(Object* o) {
+-  uint32_t r = o->refs.load(std::memory_order_relaxed);
+-  while (r > 1)
+-    if (o->refs.compare_exchange_weak(r, r - 1, std::memory_order_acq_rel)) return;
+-  Release(o->guest);
++  ReleaseHeldFast(o);
+ }
+ 
+ guest::GUID ReadGuid(uint32_t va) {
+diff --git a/src/runtime/hle/com.h b/src/runtime/hle/com.h
+index 81c2b39..2918669 100644
+--- a/src/runtime/hle/com.h
++++ b/src/runtime/hle/com.h
+@@ -64,6 +64,12 @@ Object* Find(uint32_t guest);
+ // reused): what As remembers is valid while the generation is unchanged.
+ extern std::atomic<uint32_t> g_generation;
+ 
++// Published objects by slot (the guest block's +12), exposed for lock-free
++// inline lookups in hot HLE paths (e.g. d3d9::Bind).
++constexpr uint32_t kMagic = 0x4D4F4352;  // 'RCOM'
++constexpr uint32_t kSlotCount = 1u << 20;
++extern std::atomic<Object*> g_slot[kSlotCount];
++
+ // The host object behind `guest` as a T (nullptr if not ours or not a T).
+ // Each thread remembers its last answer per T: calls ask for the same
+ // device over and over, and even the slot lookup is then skipped. A null
+@@ -72,13 +78,15 @@ extern std::atomic<uint32_t> g_generation;
+ template <typename T>
+ T* As(uint32_t guest) {
+   if (!guest) return nullptr;
+-  struct Last {
++  struct Entry {
+     uint32_t guest = 0, generation = ~0u;
+     T* object = nullptr;
+   };
+-  thread_local Last last;
++  static constexpr uint32_t kMask = 7u;
++  thread_local Entry cache[kMask + 1];
+   const uint32_t gen = g_generation.load(std::memory_order_acquire);
+-  if (last.guest == guest && last.generation == gen) return last.object;
++  Entry& e = cache[(guest >> 4) & kMask];
++  if (__builtin_expect(e.guest == guest && e.generation == gen, 1)) return e.object;
+   Object* o = Find(guest);
+   T* t;
+   if constexpr (requires { T::kTag; }) {
+@@ -87,7 +95,7 @@ T* As(uint32_t guest) {
+   } else {
+     t = dynamic_cast<T*>(o);
+   }
+-  last = {guest, gen, t};
++  e = {guest, gen, t};
+   return t;
+ }
+ 
+@@ -101,6 +109,12 @@ uint32_t Release(uint32_t guest);
+ // through Release.
+ inline void AddRefHeld(Object* o) { o->refs.fetch_add(1, std::memory_order_relaxed); }
+ void ReleaseHeld(Object* o);
++inline void ReleaseHeldFast(Object* o) {
++  uint32_t r = o->refs.load(std::memory_order_relaxed);
++  while (r > 1)
++    if (o->refs.compare_exchange_weak(r, r - 1, std::memory_order_acq_rel)) return;
++  Release(o->guest);
++}
+ 
+ bool GuidEq(uint32_t guest_guid, const guest::GUID& g);
+ guest::GUID ReadGuid(uint32_t va);
+diff --git a/src/runtime/hle/d3d9.cpp b/src/runtime/hle/d3d9.cpp
+index 44ed6ff..3f72d50 100644
+--- a/src/runtime/hle/d3d9.cpp
++++ b/src/runtime/hle/d3d9.cpp
+@@ -405,8 +405,8 @@ uint32_t QueryInterfaceFor(Ctx& c, const guest::GUID& iid) {
+ PerfCounts g_perf;
+ 
+ Device* DeviceOf(uint32_t self) {
+-  Device* d = com::As<Device>(self);
+-  if (!d) FatalF("IDirect3DDevice9 call on unknown object %08X", self);
++  Device* d = AsFast<Device>(self);
++  if (__builtin_expect(!d, 0)) FatalF("IDirect3DDevice9 call on unknown object %08X", self);
+   return d;
+ }
+ 
+diff --git a/src/runtime/hle/d3d9_draw.cpp b/src/runtime/hle/d3d9_draw.cpp
+index 0114d26..ccd71d1 100644
+--- a/src/runtime/hle/d3d9_draw.cpp
++++ b/src/runtime/hle/d3d9_draw.cpp
+@@ -554,10 +554,20 @@ const std::vector<gfx::VertexInput>& InputsFor(Device& d,
+   std::vector<guest::D3DVERTEXELEMENT9> from_fvf;
+   const std::vector<guest::D3DVERTEXELEMENT9>* elements;
+   if (VertexDecl* decl = d.decl.obj) {
+-    if (decl->layouts.size() >= kPruneLayoutsAt) PruneLayouts(decl->layouts);
++    if (__builtin_expect(decl->last_prog == prog.get() && decl->last_inputs != nullptr, 1))
++      return *decl->last_inputs;
++    if (decl->layouts.size() >= kPruneLayoutsAt) {
++      PruneLayouts(decl->layouts);
++      decl->last_prog = nullptr;
++      decl->last_inputs = nullptr;
++    }
+     auto [it, fresh] = decl->layouts.try_emplace(prog.get());
+     l = &it->second;
+-    if (!fresh && l->Of(prog.get())) return l->inputs;
++    if (!fresh && l->Of(prog.get())) {
++      decl->last_prog = prog.get();
++      decl->last_inputs = &l->inputs;
++      return l->inputs;
++    }
+     elements = &decl->elements;
+   } else if (d.fvf) {
+     if (d.fvf_layouts.size() >= kPruneLayoutsAt) PruneLayouts(d.fvf_layouts);
+@@ -761,6 +771,43 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawIndexedPrimitive", D3DDev9_DrawInde
+   return D3D_OK;
+ }
+ 
++extern "C" {
++void recomp_d3d9_draw_prim(uint32_t dev, uint32_t prim, uint32_t start_v, uint32_t prim_count) {
++  gfx::ShaderDraw sd;
++  sd.prim = prim;
++  sd.primitives = prim_count;
++  sd.base_vertex = int32_t(start_v);
++  sd.vertex_count = VerticesFor(sd.prim, sd.primitives);
++  if (!sd.vertex_count) return;
++  Draw(*DeviceOf(dev), sd, "DrawPrimitive");
++}
++void recomp_d3d9_draw_idx(uint32_t dev, uint32_t prim, int32_t base_v, uint32_t min_v,
++                          uint32_t num_v, uint32_t start_idx, uint32_t prim_count) {
++  Device* d = DeviceOf(dev);
++  Buffer* ib = d->indices.obj;
++  gfx::ShaderDraw sd;
++  sd.prim = prim;
++  sd.primitives = prim_count;
++  uint32_t n = VerticesFor(sd.prim, sd.primitives);
++  if (!ib || !n) return;
++  sd.index_size = ib->fvf_or_format == D3DFMT_INDEX32 ? 4 : 2;
++  uint64_t start = uint64_t(start_idx) * sd.index_size;
++  if (start + uint64_t(n) * sd.index_size > ib->length) return;
++  sd.indices = static_cast<const uint8_t*>(GPtr(ib->mem)) + start;
++  if (d->buffer_versions) {
++    sd.index_version = ib->contents.Version();
++    sd.index_buffer = ib->contents.id;
++    sd.index_offset = uint32_t(start);
++    sd.index_dynamic = BufferDynamic(*ib, d->gfx->FrameSerial());
++  }
++  NoteBufferUse(*d, ib);
++  sd.base_vertex = base_v;
++  sd.min_index = min_v;
++  sd.vertex_count = num_v;
++  Draw(*d, sd, "DrawIndexedPrimitive");
++}
++}  // extern "C"
++
+ // (PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride).
+ // Stream 0 is unbound afterwards, as in D3D9.
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawPrimitiveUP", D3DDev9_DrawPrimitiveUP, 5) {
+diff --git a/src/runtime/hle/d3d9_impl.h b/src/runtime/hle/d3d9_impl.h
+index 4b3c6c2..b4c33e4 100644
+--- a/src/runtime/hle/d3d9_impl.h
++++ b/src/runtime/hle/d3d9_impl.h
+@@ -175,6 +175,8 @@ struct VertexDecl final : com::Tagged<com::TagOf("d3d9.VertexDecl")> {
+   std::vector<guest::D3DVERTEXELEMENT9> elements;  // with the END marker
+   // Its input layouts by vertex shader program (d3d9_draw.cpp).
+   std::unordered_map<const hlsl::Program*, InputLayout> layouts;
++  const hlsl::Program* last_prog = nullptr;
++  const std::vector<gfx::VertexInput>* last_inputs = nullptr;
+ };
+ 
+ struct Shader final : com::Tagged<com::TagOf("d3d9.Shader")> {
+@@ -353,22 +355,42 @@ void CountBind(bool same);
+ // Bind's references for objects not found as the slot's type.
+ void BindByGuest(uint32_t old_guest, uint32_t obj);
+ 
++// Direct lock-free slot lookup without thread_local cache thrashing or
++// cross-dylib call into com::Find.
++template <typename T>
++inline T* AsFast(uint32_t guest) {
++  if (!guest) return nullptr;
++  if (__builtin_expect(g_proc->mem.IsCommittedFast(guest) && Rd32(guest + 4u) == com::kMagic, 1)) {
++    const uint32_t slot = Rd32(guest + 12u);
++    if (__builtin_expect(slot && slot < com::kSlotCount, 1)) {
++      com::Object* o = com::g_slot[slot].load(std::memory_order_acquire);
++      if (__builtin_expect(o && o->guest == guest, 1)) {
++        if constexpr (requires { T::kTag; })
++          return o->tag == T::kTag ? static_cast<T*>(o) : nullptr;
++        else
++          return dynamic_cast<T*>(o);
++      }
++    }
++  }
++  return com::As<T>(guest);
++}
++
+ // Replaces a bound object: references the new one, releases the old. The
+ // object the slot holds already: nothing to do (DXVK's SetStateTexture).
+ // The counts go through the host objects (com::AddRefHeld): the caller's
+ // reference keeps the new one alive, the slot's the old one.
+ template <typename T>
+-void Bind(Slot<T>& slot, uint32_t obj) {
++inline void Bind(Slot<T>& slot, uint32_t obj) {
+   // Counted only when <ID>_PERF is on: with it off, this is the test, inlined
+   // here, and no call (a frame makes thousands of Binds).
+-  if (perf::On()) CountBind(obj == slot.guest);
++  if (__builtin_expect(perf::On(), 0)) CountBind(obj == slot.guest);
+   if (obj == slot.guest) return;
+-  T* o = com::As<T>(obj);
+-  if ((obj && !o) || (slot.guest && !slot.obj)) {  // not a T: by the guest pointers
++  T* o = AsFast<T>(obj);
++  if (__builtin_expect((obj && !o) || (slot.guest && !slot.obj), 0)) {  // not a T: by the guest pointers
+     BindByGuest(slot.guest, obj);
+   } else {
+     if (o) com::AddRefHeld(RefObject(o));
+-    if (slot.obj) com::ReleaseHeld(RefObject(slot.obj));
++    if (slot.obj) com::ReleaseHeldFast(RefObject(slot.obj));
+   }
+   slot.guest = obj;
+   slot.obj = o;
+diff --git a/src/runtime/hle/d3d9_resource.cpp b/src/runtime/hle/d3d9_resource.cpp
+index bed777b..a316f3e 100644
+--- a/src/runtime/hle/d3d9_resource.cpp
++++ b/src/runtime/hle/d3d9_resource.cpp
+@@ -18,6 +18,9 @@
+ #include <vector>
+ #include <cstdio>
+ #include <cstring>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ #include "runtime/guest_alloc.h"
+ #include "runtime/hle/d3d9_impl.h"
+@@ -1020,6 +1023,38 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShader", D3DDev9_GetPixelShader
+ // float4 / int4 / BOOL. Float NaNs are kept as 0 (DXVK's float emulation
+ // does the same): D3D9 hardware multiplies them by 0 to 0, while here a
+ // NaN reaching a pixel spreads through everything computed from it.
++template <size_t N>
++static inline uint32_t SetFloatConstantsFast(float (&regs)[N][4], uint64_t& version,
++                                             uint32_t start, const void* src_ptr, uint32_t count) {
++  if (__builtin_expect(start > N || count > N - start, 0)) return D3DERR_INVALIDCALL;
++  if (!count) return D3D_OK;
++  const uint32_t* s = static_cast<const uint32_t*>(src_ptr);
++  uint32_t* d = reinterpret_cast<uint32_t*>(regs[start]);
++  bool changed = false;
++#if defined(__aarch64__)
++  const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
++  const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
++  uint32x4_t diff_acc = vdupq_n_u32(0);
++  for (uint32_t i = 0; i < count; i++, s += 4, d += 4) {
++    uint32x4_t v = vld1q_u32(s);
++    uint32x4_t ok = vcleq_u32(vandq_u32(v, abs_mask), inf_bits);
++    v = vandq_u32(v, ok);
++    uint32x4_t cur = vld1q_u32(d);
++    diff_acc = vorrq_u32(diff_acc, veorq_u32(v, cur));
++    vst1q_u32(d, v);
++  }
++  changed = vmaxvq_u32(diff_acc) != 0;
++#else
++  for (size_t i = 0; i < size_t(count) * 4; i++) {
++    uint32_t v = s[i];
++    if ((v & 0x7FFFFFFFu) > 0x7F800000u) v = 0;
++    if (d[i] != v) { d[i] = v; changed = true; }
++  }
++#endif
++  if (changed) version++;
++  return D3D_OK;
++}
++
+ template <typename T, size_t N, size_t W>
+ uint32_t SetConstants(Ctx& c, T (&regs)[N][W]) {
+   uint32_t start = Arg(c, 1), count = Arg(c, 3);
+@@ -1055,36 +1090,110 @@ uint32_t GetBools(Ctx& c, BOOL (&regs)[N]) {
+ }
+ 
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantF", D3DDev9_SetVertexShaderConstantF, 4) {
+-  Dev(c)->vs_f_version++;
+-  return SetConstants(c, Dev(c)->vs_f);
++  Device* d = Dev(c);
++  return SetFloatConstantsFast(d->vs_f, d->vs_f_version, Arg(c, 1), GPtr(Arg(c, 2)), Arg(c, 3));
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantF", D3DDev9_GetVertexShaderConstantF, 4) { return GetConstants(c, Dev(c)->vs_f); }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantI", D3DDev9_SetVertexShaderConstantI, 4) {
+-  Dev(c)->vs_ib_version++;
+-  return SetConstants(c, Dev(c)->vs_i);
++  Device* d = Dev(c);
++  d->vs_ib_version++;
++  return SetConstants(c, d->vs_i);
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantI", D3DDev9_GetVertexShaderConstantI, 4) { return GetConstants(c, Dev(c)->vs_i); }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantB", D3DDev9_SetVertexShaderConstantB, 4) {
+-  Dev(c)->vs_ib_version++;
+-  return SetBools(c, Dev(c)->vs_b);
++  Device* d = Dev(c);
++  d->vs_ib_version++;
++  return SetBools(c, d->vs_b);
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantB", D3DDev9_GetVertexShaderConstantB, 4) { return GetBools(c, Dev(c)->vs_b); }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantF", D3DDev9_SetPixelShaderConstantF, 4) {
+-  Dev(c)->ps_f_version++;
+-  return SetConstants(c, Dev(c)->ps_f);
++  Device* d = Dev(c);
++  return SetFloatConstantsFast(d->ps_f, d->ps_f_version, Arg(c, 1), GPtr(Arg(c, 2)), Arg(c, 3));
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantF", D3DDev9_GetPixelShaderConstantF, 4) { return GetConstants(c, Dev(c)->ps_f); }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantI", D3DDev9_SetPixelShaderConstantI, 4) {
+-  Dev(c)->ps_ib_version++;
+-  return SetConstants(c, Dev(c)->ps_i);
++  Device* d = Dev(c);
++  d->ps_ib_version++;
++  return SetConstants(c, d->ps_i);
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantI", D3DDev9_GetPixelShaderConstantI, 4) { return GetConstants(c, Dev(c)->ps_i); }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantB", D3DDev9_SetPixelShaderConstantB, 4) {
+-  Dev(c)->ps_ib_version++;
+-  return SetBools(c, Dev(c)->ps_b);
++  Device* d = Dev(c);
++  d->ps_ib_version++;
++  return SetBools(c, d->ps_b);
+ }
+ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantB", D3DDev9_GetPixelShaderConstantB, 4) { return GetBools(c, Dev(c)->ps_b); }
+ 
++extern "C" {
++void recomp_d3d9_set_rs(uint32_t dev, uint32_t state, uint32_t val) {
++  if (state < 256) DeviceOf(dev)->rs.Set(state, val);
++}
++void recomp_d3d9_set_tex(uint32_t dev, uint32_t stage, uint32_t tex) {
++  int s = SamplerIndex(stage);
++  if (s >= 0) Bind(DeviceOf(dev)->textures[s], tex);
++}
++void recomp_d3d9_set_ss(uint32_t dev, uint32_t stage, uint32_t type, uint32_t val) {
++  int s = SamplerIndex(stage);
++  if (s >= 0 && type < 14) DeviceOf(dev)->SetSamplerState(uint32_t(s), type, val);
++}
++void recomp_d3d9_set_vs(uint32_t dev, uint32_t vs) { Bind(DeviceOf(dev)->vs, vs); }
++void recomp_d3d9_set_ps(uint32_t dev, uint32_t ps) { Bind(DeviceOf(dev)->ps, ps); }
++void recomp_d3d9_set_vs_f(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  SetFloatConstantsFast(d->vs_f, d->vs_f_version, start, GPtr(ptr), count);
++}
++void recomp_d3d9_set_ps_f(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  SetFloatConstantsFast(d->ps_f, d->ps_f_version, start, GPtr(ptr), count);
++}
++void recomp_d3d9_set_vs_i(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  if (start <= 16 && count <= 16 - start) {
++    std::memcpy(d->vs_i[start], GPtr(ptr), size_t(count) * 16);
++    d->vs_ib_version++;
++  }
++}
++void recomp_d3d9_set_vs_b(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  if (start <= 16 && count <= 16 - start) {
++    std::memcpy(&d->vs_b[start], GPtr(ptr), size_t(count) * 4);
++    d->vs_ib_version++;
++  }
++}
++void recomp_d3d9_set_ps_i(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  if (start <= 16 && count <= 16 - start) {
++    std::memcpy(d->ps_i[start], GPtr(ptr), size_t(count) * 16);
++    d->ps_ib_version++;
++  }
++}
++void recomp_d3d9_set_ps_b(uint32_t dev, uint32_t start, uint32_t ptr, uint32_t count) {
++  Device* d = DeviceOf(dev);
++  if (start <= 16 && count <= 16 - start) {
++    std::memcpy(&d->ps_b[start], GPtr(ptr), size_t(count) * 4);
++    d->ps_ib_version++;
++  }
++}
++void recomp_d3d9_set_decl(uint32_t dev, uint32_t decl) {
++  Device* d = DeviceOf(dev);
++  Bind(d->decl, decl);
++  d->fvf = 0;
++}
++void recomp_d3d9_set_indices(uint32_t dev, uint32_t ib) {
++  Bind(DeviceOf(dev)->indices, ib);
++}
++void recomp_d3d9_set_stream(uint32_t dev, uint32_t n, uint32_t vb, uint32_t off, uint32_t stride) {
++  if (n >= 16) return;
++  Device::Stream& s = DeviceOf(dev)->streams[n];
++  Bind(s.buffer, vb);
++  s.offset = off;
++  s.stride = stride;
++}
++void recomp_d3d9_set_stream_freq(uint32_t dev, uint32_t n, uint32_t freq) {
++  if (n < 16) DeviceOf(dev)->streams[n].freq = freq;
++}
++}  // extern "C"
++
+ // ---- IDirect3DSurface9 -------------------------------------------------------------
+ 
+ uint32_t RefTarget(uint32_t self) { return SurfaceRefTarget(self); }
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 3e33525..399cf5d 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -19,10 +19,21 @@
+ #include "runtime/log.h"
+ #include "runtime/watchdog.h"
+ 
++namespace recomp {
++static thread_local HleTlsState t_hle_tls{nullptr, 0, 0};
++HleTlsState* CurrentHleTls() { return &t_hle_tls; }
++}  // namespace recomp
++
+ namespace recomp::hle {
+ 
+ thread_local int t_hle_depth = 0;
+ 
++namespace {
++const char* g_trace_filter = nullptr;
++double g_slow_ms = -1.0;
++std::recursive_mutex g_graphics_mu;
++}  // namespace
++
+ namespace {
+ 
+ std::map<std::pair<std::string, std::string>, Def>& Registry() {
+@@ -184,10 +195,36 @@ void CallThunk(Ctx& c, gaddr thunk) {
+            "x64 guests (HLE64) (return address %08llX)",
+            s->dll.c_str(), s->name.c_str(), ret);
+   const Def& d = *s->def;
+-  // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
+-  static const char* filter = Env("TRACE_FILTER");
+-  const bool trace = g_trace && (!filter || (s->dll + "!" + s->name).find(filter) !=
+-                                                std::string::npos);
++  if (__builtin_expect(g_slow_ms < 0.0, 0)) {
++    g_trace_filter = Env("TRACE_FILTER");
++    const char* e = Env("HLE_SLOW");
++    g_slow_ms = e ? std::atof(e) : 0.0;
++  }
++  // Fast path: 32-bit, no trace, no slow-call timing, no ddraw lock (99.99% of calls).
++  if (__builtin_expect(!x64 && !g_trace && g_slow_ms == 0.0 && !s->graphics, 1)) {
++    HleTlsState& tls = ::recomp::t_hle_tls;
++    struct FastInside {
++      HleTlsState& t;
++      const char* sn;
++      uint64_t sr;
++      FastInside(HleTlsState& t_, const char* n, uint64_t r) : t(t_), sn(t_.name), sr(t_.ret) {
++        t.name = n;
++        t.ret = r;
++        ++t.depth;
++      }
++      ~FastInside() {
++        --t.depth;
++        t.name = sn;
++        t.ret = sr;
++      }
++    } inside(tls, s->name.c_str(), ret);
++    const uint64_t r = d.fn(c);
++    c.eax = uint32_t(r);
++    c.esp += 4 + (d.nargs > 0 ? 4 * uint32_t(d.nargs) : 0);
++    return;
++  }
++  const bool trace = g_trace && (!g_trace_filter || (s->dll + "!" + s->name).find(g_trace_filter) !=
++                                                        std::string::npos);
+   if (trace) {
+     std::string args;
+     for (int i = 0; i < std::max(d.nargs, 0) && i < 8; i++) {
+@@ -198,36 +235,28 @@ void CallThunk(Ctx& c, gaddr thunk) {
+     TraceF("[%04X] %s!%s(%s) from %08llX\n", CurrentThread()->tid,
+            s->dll.c_str(), s->name.c_str(), args.c_str(), ret);
+   }
+-  // For hang dumps: which import this thread is inside (innermost). A
+-  // guest exception's unwind (GuestResume) may leave through the handler,
+-  // so this is undone on the way out either way.
+   struct Inside {
+-    const char* saved_name = t_wd_hle_name;
+-    uint64_t saved_ret = t_wd_hle_ret;
+-    Inside(const char* name, uint64_t ret) {
+-      t_wd_hle_name = name;
+-      t_wd_hle_ret = ret;
+-      ++t_hle_depth;
++    HleTlsState& t;
++    const char* saved_name;
++    uint64_t saved_ret;
++    Inside(const char* name, uint64_t ret) : t(::recomp::t_hle_tls), saved_name(t.name), saved_ret(t.ret) {
++      t.name = name;
++      t.ret = ret;
++      ++t.depth;
+     }
+     ~Inside() {
+-      --t_hle_depth;
+-      t_wd_hle_name = saved_name;
+-      t_wd_hle_ret = saved_ret;
++      --t.depth;
++      t.name = saved_name;
++      t.ret = saved_ret;
+     }
+   };
+-  // <ID>_HLE_SLOW=ms: calls that took longer are logged, with the time
+-  // spent waiting for the graphics lock.
+-  static const double slow_ms = [] {
+-    const char* e = Env("HLE_SLOW");
+-    return e ? std::atof(e) : 0.0;
+-  }();
++  const double slow_ms = g_slow_ms;
+   uint64_t t0 = slow_ms > 0 ? platform::MonotonicNs() : 0, t_locked = t0;
+   uint64_t r;
+   {
+     Inside inside(s->name.c_str(), ret);
+-    static std::recursive_mutex graphics_mu;
+     std::unique_lock<std::recursive_mutex> gl;
+-    if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(graphics_mu);
++    if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(g_graphics_mu);
+     if (t0) t_locked = platform::MonotonicNs();
+     r = d.fn(c);
+   }
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 46de072..b0f9082 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -125,9 +125,9 @@ void PutWStr(gaddr va, const std::string& s) {
+ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
+   // Guest code runs here: faults are guest access violations again.
+   struct DepthGuard {
+-    int saved = hle::t_hle_depth;
+-    DepthGuard() { hle::t_hle_depth = 0; }
+-    ~DepthGuard() { hle::t_hle_depth = saved; }
++    int saved = CurrentHleTls()->depth;
++    DepthGuard() { CurrentHleTls()->depth = 0; }
++    ~DepthGuard() { CurrentHleTls()->depth = saved; }
+   } guard;
+   if (g_proc->x64) {
+     // Win64: the callee finds its stack arguments above the return
+@@ -340,7 +340,7 @@ static void* ServiceThreadMain(void* arg) {
+   CheckHostFp();
+   InstallSignalStack();
+   RegisterGuestHostThread("service", s->t->tid);
+-  hle::t_hle_depth = 1;
++  CurrentHleTls()->depth = 1;
+   s->fn();
+   return nullptr;
+ }
+diff --git a/src/runtime/sse.h b/src/runtime/sse.h
+index 55ef3cc..ec5d244 100644
+--- a/src/runtime/sse.h
++++ b/src/runtime/sse.h
+@@ -105,7 +105,11 @@ struct Bits<true> {
+ };
+ 
+ [[gnu::always_inline]] inline bool UsualMxcsr(uint32_t mxcsr) {
++#ifdef RECOMP_SSE_HOST
++  return (mxcsr & 0xFFC0u) == 0x1F80u;
++#else
+   return (mxcsr & 0xFFE0u) == 0x1FA0u;
++#endif
+ }
+ 
+ template <bool D>
+diff --git a/src/runtime/watchdog.cpp b/src/runtime/watchdog.cpp
+index a83922a..6a5e6f0 100644
+--- a/src/runtime/watchdog.cpp
++++ b/src/runtime/watchdog.cpp
+@@ -84,10 +84,12 @@ void OnDumpSignal(int) {
+   }
+   int fd = g_dump_fd.load();
+   if (fd >= 0) {
+-    if (const char* n = t_wd_hle_name) {
++    const HleTlsState* h = CurrentHleTls();
++    if (const char* n = (h && h->name) ? h->name : t_wd_hle_name) {
++      const uint64_t hr = (h && h->name) ? h->ret : t_wd_hle_ret;
+       char buf[160];
+       std::snprintf(buf, sizeof buf, "in import (last entered): %s, called from guest %08llX\n",
+-                    n, (unsigned long long)t_wd_hle_ret);
++                    n, (unsigned long long)hr);
+       WriteAll(fd, buf);
+     }
+     void* frames[512];
+diff --git a/src/runtime/watchdog.h b/src/runtime/watchdog.h
+index c6c4de3..0e7000b 100644
+--- a/src/runtime/watchdog.h
++++ b/src/runtime/watchdog.h
+@@ -22,9 +22,14 @@ void WatchdogFrame();
+ void WatchdogAppActive(bool active);
+ 
+ // The import a thread is executing (innermost) and its guest return
+-// address, maintained by hle::CallThunk; null outside imports. Exception
+-// unwinds through an import leave them stale, so dumps say "last".
++// address, maintained by hle::CallThunk; null outside imports.
+ extern thread_local const char* t_wd_hle_name;
+ extern thread_local uint64_t t_wd_hle_ret;
++struct HleTlsState {
++  const char* name;
++  uint64_t ret;
++  int depth;
++};
++HleTlsState* CurrentHleTls();
+ 
+ }  // namespace recomp

@@ -161,11 +161,12 @@ def callee_ret(t):
 
 
 class Walk:
-    def __init__(self, layout=None, hint=None, tolerant=False):
+    def __init__(self, layout=None, hint=None, tolerant=False, use_xf=False):
         self.hint = hint or {}
         self.hint_fk = {}
         self.kept = {}
         self.tolerant = tolerant
+        self.use_xf = use_xf
         self.lines = []
         self.sd = 0              # esp's displacement from self.base
         self.base = 'entry'
@@ -542,8 +543,27 @@ class Walk:
             carry = {'cmp': '(cu < cv)', 'add': '(cl + cr < cl)', 'neg': '(res != 0)'}[f[0] if f[0] == 'cmp' else f[1]]
             cur, src = self.load(a, o[0]), self.load(a, o[1])
             op = '+' if mn == 'adc' else '-'
-            E(f'  {{ const uint32_t r = uint32_t({cur} {op} {src} {op} uint32_t{carry}); ' + self.store(a, o[0], 'r') + ' }')
+            E(f'  {{ const uint32_t r = uint32_t({cur} {op} {src} {op} uint32_t{carry}); ' + self.store(a, o[0], 'r') + ' res = r; }')
+            self.flags = ('res', mn)
+        elif mn in ('rol', 'ror') and len(o) == 2 and self.opsize(o[0]) == 4:
+            cur = self.load(a, o[0])
+            if o[1] == 'cl':
+                k = '(ecx & 31u)'
+                expr = f'({k} ? (({cur} << {k}) | ({cur} >> (32u - {k}))) : {cur})' if mn == 'rol' else f'({k} ? (({cur} >> {k}) | ({cur} << (32u - {k}))) : {cur})'
+            elif IMM.match(o[1]):
+                k = int(o[1], 0) & 31
+                expr = cur if k == 0 else (f'(({cur} << {k}) | ({cur} >> {32 - k}))' if mn == 'rol' else f'(({cur} >> {k}) | ({cur} << {32 - k}))')
+            else:
+                fail(a, f'rotate form {mn} {o}')
+            E('  ' + self.store(a, o[0], f'uint32_t({expr})'))
             self.flags = None
+        elif mn == 'leave' and not local:
+            E('  esp = ebp; ebp = Rd<uint32_t>(esp); esp += 4;')
+            self.base, self.sd = ('leave', a), 0
+        elif mn == 'movsd' and o and 'es:' in o[0]:
+            E('  Wr<uint32_t>(edi, Rd<uint32_t>(esi)); esi += 4; edi += 4;  // movsd (DF = 0)')
+        elif mn == 'stosd':
+            E('  Wr<uint32_t>(edi, eax); edi += 4;  // stosd (DF = 0)')
         elif mn == 'cdq':
             E('  edx = uint32_t(int32_t(eax) >> 31);')
         elif mn in ('div', 'idiv') and len(o) == 1 and self.opsize(o[0]) == 4:
@@ -662,6 +682,15 @@ class Walk:
             E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = U(float(int32_t(s.l[i]))); }}')
         elif mn == 'cvttps2dq':
             E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = CvttF2I(F(s.l[i])); }}')
+        elif mn == 'cvtps2dq':
+            E(f'  {{ const V s = {self.xload(a, o[1], True)}; for (int i = 0; i < 4; i++) X{x}.l[i] = CvtF2I(F(s.l[i])); }}')
+        elif mn == 'packssdw':
+            E(f'  {{ const V s = {self.xload(a, o[1], True)}; X{x} = PackSSDW(X{x}, s); }}')
+        elif mn == 'punpcklwd':
+            E(f'  {{ const V s = {self.xload(a, o[1], True)}; X{x} = PunpckLWD(X{x}, s); }}')
+        elif mn == 'pextrw' and xmm(o[1]) is not None:
+            k = int(o[2], 0) & 7
+            E(f'  {o[0]} = (X{xmm(o[1])}.l[{k >> 1}] >> {16 * (k & 1)}) & 0xFFFFu;')
         elif mn == 'movd':
             if x is not None:
                 E(f'  X{x} = V{{{{{self.load(a, o[1])}, 0, 0, 0}}}};')
@@ -732,18 +761,22 @@ class Walk:
     def st(self, a, i):
         while i >= self.fd:
             # deeper than this code's own values: the x87 model's (the
-            # caller's or a callee's, PC=24 floats), taken over at the bottom
+            # caller's or a callee's), taken over at the bottom
             if self.fd >= 8:
                 fail(a, 'x87 stack overflow')
             shift = ' '.join(f'T{k} = T{k - 1};' for k in range(self.fd, 0, -1))
-            self.E(f'  {shift} T0 = X87PopF32(c);'.replace('   ', ' '))
+            pop_fn = 'X87PopX<XF>(c)' if self.use_xf else 'X87PopF32(c)'
+            self.E(f'  {shift} T0 = {pop_fn};'.replace('   ', ' '))
             self.fd += 1
         return f'T{self.fd - 1 - i}'
 
     def spill_x87(self):
         # this code's values back to the model, bottom first
         for k in range(self.fd):
-            self.E(f'  X87PushF32(c, T{k});')
+            if self.use_xf:
+                self.E(f'  X87PushX<XF>(c, T{k});')
+            else:
+                self.E(f'  X87PushF32(c, T{k});')
         self.fd = 0
 
     def push(self, a, v):
@@ -776,44 +809,77 @@ class Walk:
             if sti(o[0]) is not None:
                 self.push(a, self.st(a, sti(o[0])))
             else:
-                self.push(a, m32(o[0]))
+                v = m32(o[0])
+                self.push(a, f'XF(F({v}))' if self.use_xf else v)
         elif mn in ('fldz', 'fld1'):
-            self.push(a, '0x0u' if mn == 'fldz' else '0x3f800000u')
+            if self.use_xf:
+                self.push(a, 'XF(0.0)' if mn == 'fldz' else 'XF(1.0)')
+            else:
+                self.push(a, '0x0u' if mn == 'fldz' else '0x3f800000u')
         elif mn == 'fild':
             self.x87 = True
-            sz = self.opsize(o[0])
+            k_m, e_m, sz = self.mem(a, o[0])
             if sz == 4:
-                self.push(a, f'U(float(int32_t({self.load(a, o[0])})))')
+                self.push(a, f'XF(int32_t({self.load(a, o[0])}))' if self.use_xf else f'U(float(int32_t({self.load(a, o[0])})))')
             elif sz == 2:
-                self.push(a, f'U(float(int16_t({self.load(a, o[0])})))')
+                self.push(a, f'XF(int16_t({self.load(a, o[0])}))' if self.use_xf else f'U(float(int16_t({self.load(a, o[0])})))')
+            elif sz == 8:
+                ld64 = self.frd(k_m, e_m, 'int64_t')
+                self.push(a, f'XF({ld64})' if self.use_xf else f'U(float({ld64}))')
             else:
                 fail(a, 'fild size')
         elif mn in ('fst', 'fstp'):
             if sti(o[0]) is not None:
                 E(f'  {self.st(a, sti(o[0]))} = {self.st(a, 0)};')
             else:
-                E('  ' + self.store(a, o[0], self.st(a, 0)))
+                v = f'U(float({self.st(a, 0)}))' if self.use_xf else self.st(a, 0)
+                E('  ' + self.store(a, o[0], v))
             if mn == 'fstp':
                 self.fd -= 1
         elif mn == 'fistp' or mn == 'fist':
             self.x87 = True
-            if self.opsize(o[0]) != 4:
+            k_m, e_m, msz = self.mem(a, o[0])
+            if msz == 4:
+                fn = f'FistX<XF>(c, {self.st(a, 0)})' if self.use_xf else f'FistF(c, F({self.st(a, 0)}))'
+                E('  ' + self.store(a, o[0], fn))
+            elif msz == 8:
+                fn = f'Fist64X<XF>(c, {self.st(a, 0)})' if self.use_xf else f'Fist64X<float>(c, F({self.st(a, 0)}))'
+                if k_m == 'frame':
+                    self.written(e_m, 8)
+                    E(f'  FrWr<int64_t>(Fr, {self.fidx(e_m)}, {fn});')
+                else:
+                    E(f'  Wr<int64_t>({e_m}, {fn});')
+            else:
                 fail(a, 'fistp size')
-            E('  ' + self.store(a, o[0], f'FistF(c, F({self.st(a, 0)}))'))
             if mn == 'fistp':
                 self.fd -= 1
+        elif mn in ('fiadd', 'fisub', 'fisubr', 'fimul', 'fidiv', 'fidivr'):
+            self.x87 = True
+            if self.cw_changed:
+                E(f'  {"CheckCwX<XF>" if self.use_xf else "CheckCw"}(c, {a:#x}u);')
+            op = {'fiadd': '+', 'fisub': '-', 'fisubr': '-', 'fimul': '*', 'fidiv': '/', 'fidivr': '/'}[mn]
+            rev = mn in ('fisubr', 'fidivr')
+            sz = self.opsize(o[0])
+            cast = 'int16_t' if sz == 2 else 'int32_t'
+            s = f'XF({cast}({self.load(a, o[0], sz)}))' if self.use_xf else f'float({cast}({self.load(a, o[0], sz)}))'
+            d = self.st(a, 0)
+            if self.use_xf:
+                E(f'  {d} = XF({s} {op} {d});' if rev else f'  {d} = XF({d} {op} {s});')
+            else:
+                E(f'  {d} = U({s} {op} F({d}));' if rev else f'  {d} = U(F({d}) {op} {s});')
         elif mn == 'fxch':
             j = sti(o[0]) if o else 1
             E(f'  std::swap({self.st(a, 0)}, {self.st(a, j)});')
         elif base in ARITH:
             self.x87 = True
-            if self.cw_changed:  # floats are right only at the entry's PC=24/nearest: logged if not
-                E(f'  CheckCw(c, {a:#x}u);')
+            if self.cw_changed:
+                E(f'  {"CheckCwX<XF>" if self.use_xf else "CheckCw"}(c, {a:#x}u);')
             op = ARITH[base]
             rev = base in ('fsubr', 'fdivr')
             pop = mn != base
             if len(o) == 1 and sti(o[0]) is None:  # st0 op= m32
-                d, s = self.st(a, 0), f'{m32(o[0])}'
+                mv = m32(o[0])
+                d, s = self.st(a, 0), (f'XF(F({mv}))' if self.use_xf else f'{mv}')
             elif len(o) == 0:  # faddp: st(1) op= st0, pop
                 d, s = self.st(a, 1), self.st(a, 0)
             elif len(o) == 2 and o[1] == 'st':  # st(i) op= st0
@@ -822,29 +888,48 @@ class Walk:
                 d, s = self.st(a, 0), self.st(a, sti(o[1]))
             else:
                 fail(a, f'x87 form {mn} {o}')
-            if rev:
-                E(f'  {d} = U(F({s}) {op} F({d}));')
+            if self.use_xf:
+                if rev:
+                    E(f'  {d} = XF({s} {op} {d});')
+                else:
+                    E(f'  {d} = XF({d} {op} {s});')
             else:
-                E(f'  {d} = U(F({d}) {op} F({s}));')
+                if rev:
+                    E(f'  {d} = U(F({s}) {op} F({d}));')
+                else:
+                    E(f'  {d} = U(F({d}) {op} F({s}));')
             if pop:
                 self.fd -= 1
         elif mn in ('fchs', 'fabs'):
-            E(f'  {self.st(a, 0)} {"^= 0x80000000u" if mn == "fchs" else "&= 0x7FFFFFFFu"};')
+            if self.use_xf:
+                E(f'  {self.st(a, 0)} = {"-" + self.st(a, 0) if mn == "fchs" else "std::fabs(" + self.st(a, 0) + ")"};')
+            else:
+                E(f'  {self.st(a, 0)} {"^= 0x80000000u" if mn == "fchs" else "&= 0x7FFFFFFFu"};')
         elif mn == 'fsqrt':
             self.x87 = True
-            E(f'  {self.st(a, 0)} = U(std::sqrt(F({self.st(a, 0)})));')
+            if self.use_xf:
+                E(f'  {self.st(a, 0)} = std::sqrt({self.st(a, 0)});')
+            else:
+                E(f'  {self.st(a, 0)} = U(std::sqrt(F({self.st(a, 0)})));')
         elif mn in ('fcom', 'fcomp', 'fcompp', 'fucom', 'fucomp', 'fucompp'):
             if not o:
                 s = self.st(a, 1)
+                sb = f'double({s})' if self.use_xf else f'F({s})'
             elif sti(o[0]) is not None:
                 s = self.st(a, sti(o[0]))
+                sb = f'double({s})' if self.use_xf else f'F({s})'
             else:
                 s = m32(o[0])
-            E(f'  fa = F({self.st(a, 0)}); fb = F({s});')
+                sb = f'double(F({s}))' if self.use_xf else f'F({s})'
+            sa = f'double({self.st(a, 0)})' if self.use_xf else f'F({self.st(a, 0)})'
+            E(f'  fa = {sa}; fb = {sb};')
             self.fd -= mn.count('p')
             self.flags = ('fcom',)
         elif mn in ('fcomi', 'fcomip', 'fucomi', 'fucomip', 'fcompi', 'fucompi'):
-            E(f'  fa = F({self.st(a, 0)}); fb = F({self.st(a, sti(o[1]))});')
+            if self.use_xf:
+                E(f'  fa = double({self.st(a, 0)}); fb = double({self.st(a, sti(o[1]))});')
+            else:
+                E(f'  fa = F({self.st(a, 0)}); fb = F({self.st(a, sti(o[1]))});')
             self.fd -= mn.endswith('p') or mn.endswith('pi')
             self.flags = ('ucomi',)
         elif mn == 'fnstcw':
@@ -886,7 +971,7 @@ class Walk:
                 E(f'  esp = uint32_t(esp {dict(add="+", sub="-", **{"and": "&"})[mn]} {imm(o[1])});')
             return
         sz = self.opsize(o[0])
-        if sz == 2 and mn not in ('add', 'sub', 'and', 'or', 'xor', 'inc', 'dec'):
+        if sz == 2 and mn not in ('add', 'sub', 'and', 'or', 'xor', 'inc', 'dec', 'shl', 'shr', 'sar'):
             fail(a, f'16-bit {mn}')
         if mn == 'xor' and len(o) == 2 and o[0] == o[1]:
             E('  ' + self.store(a, o[0], '0u') + ' res = 0;')
@@ -904,18 +989,22 @@ class Walk:
             E('  ' + self.store(a, o[0], expr))
             self.flags = None
             return
-        if mn in ('shl', 'shr', 'sar') and len(o) == 2 and o[1] == 'cl' and sz == 4:
-            op = {'shl': f'({cur} << (ecx & 31u))', 'shr': f'({cur} >> (ecx & 31u))', 'sar': f'uint32_t(int32_t({cur}) >> (ecx & 31u))'}[mn]
+        if mn in ('shl', 'shr', 'sar') and len(o) == 2 and o[1] == 'cl':
+            st = {1: 'int8_t', 2: 'int16_t', 4: 'int32_t'}[sz]
+            mask = {1: ' & 0xFFu', 2: ' & 0xFFFFu', 4: ''}[sz]
+            op = {'shl': f'(({cur} << (ecx & 31u)){mask})', 'shr': f'({cur} >> (ecx & 31u))', 'sar': f'uint32_t({st}({cur}) >> (ecx & 31u))'}[mn]
             E('  ' + self.store(a, o[0], f'uint32_t({op})'))
             self.flags = None  # a zero count leaves them: not modelled
             return
         if mn in ('shl', 'shr', 'sar'):
             if len(o) == 1:
                 o = o + ['1']
-            if not IMM.match(o[1]) or sz != 4:
+            if not IMM.match(o[1]) or sz not in (1, 2, 4):
                 fail(a, 'shift form')
             k = int(o[1], 0) & 31
-            expr = {'shl': f'({cur} << {k})', 'shr': f'({cur} >> {k})', 'sar': f'uint32_t(int32_t({cur}) >> {k})'}[mn]
+            st = {1: 'int8_t', 2: 'int16_t', 4: 'int32_t'}[sz]
+            mask = {1: ' & 0xFFu', 2: ' & 0xFFFFu', 4: ''}[sz]
+            expr = {'shl': f'(({cur} << {k}){mask})', 'shr': f'({cur} >> {k})', 'sar': f'uint32_t({st}({cur}) >> {k})'}[mn]
         elif mn in ('inc', 'dec'):
             expr = f'({cur} {"+" if mn == "inc" else "-"} 1u)'
         elif mn == 'neg':
@@ -1030,26 +1119,170 @@ if '--ret-fd' in sys.argv:
     print(max(w.ret_fd) if w.ret_fd else 0)
     sys.exit(0)
 nbytes = 0
+layout = None
 if local and w.fr:
     layout = {}
     for tag in sorted({t for t, o in w.fr}):
         offs = [o for t, o in w.fr if t == tag]
         layout[tag] = (nbytes, min(offs))
         nbytes += max(offs) - min(offs) + 16
-    w3 = Walk(layout, hint=w.at)
-    w3.fw_all = w.fw
+if layout is not None or w.x87:
+    w3 = Walk(layout, hint=w.at, use_xf=w.x87)
+    if layout is not None:
+        w3.fw_all = w.fw
     w3.hint_fk = w.fk
     w3.run()
     w = w3
 
+# Find which X0..X7 registers the function body actually references (excluding XmmIn/XmmOut).
+used_xmm = sorted({
+    int(m)
+    for ln in w.lines
+    if 'XmmIn(' not in ln and 'XmmOut(' not in ln
+    for m in re.findall(r'\bX([0-7])\b', ln)
+})
+
+# Exact per-site XMM dataflow analysis (100% bit-exact):
+# - Forward `dirty`: XMMs modified since function entry or last XmmIn (after a call).
+#   An XmmOut only needs to store `dirty` registers (clean ones already match c.xmm[k]).
+# - Backward `live`: XMMs that can be read before being completely overwritten on some path
+#   prior to the next XmmIn/return. Function entry and each XmmIn only need to load `live` registers.
+entry_ld_set = set(used_xmm)
+site_ld = {}   # line_idx -> sorted list of k to XmmLd
+site_st = {}   # line_idx -> sorted list of k to XmmSt
+
+if used_xmm:
+    nL = len(w.lines)
+    lbl_idx = {}
+    for idx, ln in enumerate(w.lines):
+        m_lbl = re.match(r'^(L_[0-9A-F]{8}):$', ln)
+        if m_lbl:
+            lbl_idx[m_lbl.group(1)] = idx
+
+    # Build CFG edges over lines
+    succ = [[] for _ in range(nL)]
+    for idx, ln in enumerate(w.lines):
+        if 'return;' in ln or '__builtin_trap()' in ln:
+            continue
+        m_g = re.search(r'\bgoto (L_[0-9A-F]{8});', ln)
+        if m_g and not ln.lstrip().startswith('if ') and not ln.lstrip().startswith('case '):
+            if m_g.group(1) in lbl_idx:
+                succ[idx].append(lbl_idx[m_g.group(1)])
+            continue
+        if m_g:
+            if m_g.group(1) in lbl_idx:
+                succ[idx].append(lbl_idx[m_g.group(1)])
+        if ln.lstrip().startswith('switch ('):
+            # gather all following case labels until '}'
+            j = idx + 1
+            while j < nL and w.lines[j].strip() != '}':
+                mc = re.search(r'goto (L_[0-9A-F]{8});', w.lines[j])
+                if mc and mc.group(1) in lbl_idx:
+                    succ[idx].append(lbl_idx[mc.group(1)])
+                j += 1
+            continue
+        if idx + 1 < nL:
+            succ[idx].append(idx + 1)
+
+    # Classify each line's XMM use / full_def / mod / barrier
+    line_use = [0] * nL
+    line_fdef = [0] * nL
+    line_mod = [0] * nL
+    is_in = [False] * nL
+    is_out = [False] * nL
+    for idx, ln in enumerate(w.lines):
+        if 'XmmIn(c, X0, X1, X2, X3, X4, X5, X6, X7);' in ln:
+            is_in[idx] = True
+            continue
+        if 'XmmOut(c, X0, X1, X2, X3, X4, X5, X6, X7);' in ln:
+            is_out[idx] = True
+            continue
+        if ln.lstrip().startswith('//'):
+            continue
+        refs = {int(m) for m in re.findall(r'\bX([0-7])\b', ln)}
+        if not refs:
+            continue
+        # Check for pure full overwrite: `  X{k} = <rhs without X{k}>;`
+        m_fd = re.match(r'^\s*X([0-7])\s*=\s*(.+);$', ln)
+        if m_fd:
+            k = int(m_fd.group(1))
+            rhs = m_fd.group(2)
+            rhs_refs = {int(m) for m in re.findall(r'\bX([0-7])\b', rhs)}
+            line_mod[idx] |= (1 << k)
+            if k not in rhs_refs:
+                line_fdef[idx] |= (1 << k)
+            for r in rhs_refs:
+                line_use[idx] |= (1 << r)
+        else:
+            # Conservative: every referenced Xk may be read; any LHS/SetD/swap modifies it
+            for r in refs:
+                line_use[idx] |= (1 << r)
+            for m in re.findall(r'\bX([0-7])(?:\.l\[[^\]]+\]\s*[+\-*/&|^]?=|\s*=)', ln):
+                line_mod[idx] |= (1 << int(m))
+            for m in re.findall(r'SetD\(X([0-7]),', ln):
+                line_mod[idx] |= (1 << int(m))
+
+    # Forward dataflow: dirty_in[idx] = bitmask of XMMs modified since entry or last XmmIn
+    dirty_in = [0] * nL
+    dirty_out = [0] * nL
+    changed = True
+    while changed:
+        changed = False
+        for idx in range(nL):
+            din = dirty_in[idx]
+            dout = 0 if is_in[idx] else (din | line_mod[idx])
+            if dout != dirty_out[idx]:
+                dirty_out[idx] = dout
+                changed = True
+            for s in succ[idx]:
+                nd = dirty_in[s] | dout
+                if nd != dirty_in[s]:
+                    dirty_in[s] = nd
+                    changed = True
+
+    # Backward dataflow: live_in[idx] = bitmask of XMMs read before full_def (prior to next XmmIn)
+    live_in = [0] * nL
+    live_out = [0] * nL
+    changed = True
+    while changed:
+        changed = False
+        for idx in range(nL - 1, -1, -1):
+            lo = 0
+            for s in succ[idx]:
+                lo |= live_in[s]
+            live_out[idx] = lo
+            if is_in[idx]:
+                li = 0
+            elif is_out[idx]:
+                # XmmOut only reads dirty_in[idx] (and preserves liveness across return=no succ)
+                li = lo | dirty_in[idx]
+            else:
+                li = (lo & ~line_fdef[idx]) | line_use[idx]
+            if li != live_in[idx]:
+                live_in[idx] = li
+                changed = True
+
+    entry_ld_set = [k for k in used_xmm if (live_in[0] >> k) & 1] if nL else []
+    for idx in range(nL):
+        if is_in[idx]:
+            site_ld[idx] = [k for k in used_xmm if (live_out[idx] >> k) & 1]
+        elif is_out[idx]:
+            site_st[idx] = [k for k in used_xmm if (dirty_in[idx] >> k) & 1]
+
+xmm_entry_str = ' '.join(f'XmmLd(c, {k}, X{k});' for k in entry_ld_set)
+
 print(f'// {name}: GTAIV.exe {start:08X}-{end - 1:08X} by tools/x86n.py, {"frame local" if local else "frame on the guest stack"}'
-      + ('; x87 as floats: run only under PC=24, RC=nearest.' if w.x87 else '.'))
+      + ('; x87 templated for PC=24 (float) and PC=53 (double), RC=nearest.' if w.x87 else '.'))
 print(f'[[maybe_unused]] constexpr bool {name}_x87 = {"true" if w.x87 else "false"};')
 print(f'// x87-result callees: {",".join(f"{t:08X}" for t in sorted(w.x87ret))}')
 print(f'[[maybe_unused]] static const uint32_t {name}_x87ret[] = {{{"".join(f"{t:#x}u, " for t in sorted(w.x87ret))}0}};')
 for t in sorted(w.decl):
     print(f'void f_{t:08X}(Ctx& c);')
-print(f'[[maybe_unused]] static void {name}(Ctx& c) {{')
+if w.x87:
+    print(f'template <typename XF>')
+    print(f'[[maybe_unused]] static void {name}_T(Ctx& c) {{')
+else:
+    print(f'[[maybe_unused]] static void {name}(Ctx& c) {{')
 print('  using namespace ::recomp::gen::native;')
 if local:
     print('  uint32_t eax = c.eax, ecx = c.ecx, edx = c.edx, ebx = c.ebx, esi = c.esi, edi = c.edi, ebp;')
@@ -1057,11 +1290,31 @@ if local:
         print(f'  alignas(16) uint8_t Fr[{nbytes}];  // the frame')
 else:
     print('  uint32_t eax = c.eax, ecx = c.ecx, edx = c.edx, ebx = c.ebx, esp = c.esp, ebp = c.ebp, esi = c.esi, edi = c.edi;')
-print('  V X0, X1, X2, X3, X4, X5, X6, X7;')
-print('  [[maybe_unused]] uint32_t T0, T1, T2, T3, T4, T5, T6, T7;  // x87 values (PC=24: floats)')
-print('  XmmIn(c, X0, X1, X2, X3, X4, X5, X6, X7);')
+if used_xmm:
+    print('  V ' + ', '.join(f'X{k}' for k in used_xmm) + ';')
+if w.x87:
+    print('  [[maybe_unused]] XF T0, T1, T2, T3, T4, T5, T6, T7;  // x87 values (PC=24: float, PC=53: double)')
+else:
+    print('  [[maybe_unused]] uint32_t T0, T1, T2, T3, T4, T5, T6, T7;  // x87 values (raw m32 bits)')
+if xmm_entry_str:
+    print('  ' + xmm_entry_str)
 print('  [[maybe_unused]] uint32_t res = 0, cl = 0, cr = 0, cu = 0, cv = 0, calltarget = 0;')
 print('  [[maybe_unused]] double fa = 0, fb = 0;  // a compare\'s operands')
-for l in w.lines:
+for idx, l in enumerate(w.lines):
+    if 'XmmIn(c, X0, X1, X2, X3, X4, X5, X6, X7);' in l:
+        rep = ' '.join(f'XmmLd(c, {k}, X{k});' for k in site_ld.get(idx, []))
+        l = l.replace('XmmIn(c, X0, X1, X2, X3, X4, X5, X6, X7);', rep)
+        if not l.strip():
+            continue
+    if 'XmmOut(c, X0, X1, X2, X3, X4, X5, X6, X7);' in l:
+        rep = ' '.join(f'XmmSt(c, {k}, X{k});' for k in site_st.get(idx, []))
+        l = l.replace('XmmOut(c, X0, X1, X2, X3, X4, X5, X6, X7);', rep)
+        if not l.strip():
+            continue
     print(l)
 print('}')
+if w.x87:
+    print(f'[[maybe_unused]] static void {name}(Ctx& c) {{')
+    print(f'  if ((c.fpu.cw & 0x0F00u) == 0x0200u) {name}_T<double>(c);')
+    print(f'  else {name}_T<float>(c);')
+    print('}')

@@ -36,7 +36,10 @@ add_subdirectory("${X86RECOMP_DIR}" x86recomp)
 recomp_add_lifted(gtaiv_lifted "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 if(TARGET gtaiv_lifted)
   add_executable(gtaiv src/main.cpp src/game_args.cpp src/language.cpp src/paul.cpp src/integrity.cpp src/diagnostics.cpp src/widescreen.cpp src/crt_math.cpp
-    src/bench.cpp src/fixes.cpp src/jobs.cpp src/options.cpp src/perf.cpp src/episodes.cpp src/mods.cpp src/threads.cpp src/native.cpp src/pad_icons.cpp
+    src/bench.cpp src/fixes.cpp src/jobs.cpp src/options.cpp src/perf.cpp src/episodes.cpp src/mods.cpp src/threads.cpp src/native.cpp
+    src/native_ex0.cpp src/native_ex1.cpp src/native_ex2.cpp src/native_ex3.cpp src/native_ex4.cpp
+    src/native_ex5.cpp src/native_ex6.cpp src/native_ex7.cpp src/native_ex8.cpp src/native_ex9.cpp
+    src/pad_icons.cpp
     src/saves.cpp
     src/pad_feedback.cpp
     src/spatial_audio.cpp

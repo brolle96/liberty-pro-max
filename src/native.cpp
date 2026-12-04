@@ -5,6 +5,7 @@
 // workers by their own time (run/perf/s1_final_sample.txt), among them
 // 004FFB70 (phBoundComposite extents) and the physics' 00567940.
 
+#include <dlfcn.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -25,6 +26,40 @@
 namespace recomp::gen {
 
 namespace native {
+
+const bool g_fast_all_on = [] {
+  const char* off = std::getenv("GTAIV_NATIVE_OFF");
+  return On() && (!off || !*off);
+}();
+
+uint64_t g_disp_lo = 0, g_disp_size = 0;
+const ::recomp::GuestFn* g_disp_table = nullptr;
+
+void DispatchSlowInit(Ctx& c, uint32_t target, uint32_t site) {
+  if (!g_disp_table) {
+    static bool tried = false;
+    if (!tried) {
+      tried = true;
+      using GetFn = void (*)(uint64_t*, uint64_t*, const ::recomp::GuestFn**);
+      if (auto fn = reinterpret_cast<GetFn>(dlsym(RTLD_DEFAULT, "recomp_get_exe_dispatch"))) {
+        uint64_t lo = 0, sz = 0;
+        const ::recomp::GuestFn* tbl = nullptr;
+        fn(&lo, &sz, &tbl);
+        if (tbl && sz) {
+          g_disp_lo = lo;
+          g_disp_table = tbl;
+          g_disp_size = sz;
+          const uint64_t off = uint64_t(target) - lo;
+          if (off < sz && tbl[off]) {
+            tbl[off](c);
+            return;
+          }
+        }
+      }
+    }
+  }
+  ::recomp::Dispatch(c, target, site);
+}
 
 bool Enabled(uint32_t va) {
   static const std::set<uint32_t> off = [] {
@@ -86,8 +121,8 @@ bool Enabled(uint32_t va) {
 #include "native/006A0960.inc"
 #include "native/00413A60.inc"
 #include "native/00414C20.inc"
-#include "native/00404680.inc"
-#include "native/00404B60.inc"
+// overridden in d3d9_fast.inc: #include "native/00404680.inc"
+// overridden in d3d9_fast.inc: #include "native/00404B60.inc"
 #include "native/00ADF150.inc"
 #include "native/00A42930.inc"
 #include "native/00446F70.inc"
@@ -456,9 +491,7 @@ void Anticull_00A1DC10(Ctx& c);
 #define NATIVE(VA)                                                      \
   void f_##VA##_lifted(Ctx& c);                                         \
   void f_##VA(Ctx& c) {                                                 \
-    /* GTAIV_NATIVE and GTAIV_NATIVE_OFF, looked up once a function. */ \
-    static const bool on = native::On() && native::Enabled(0x##VA);     \
-    if (native::Use(c, on, Native_##VA##_x87))                          \
+    if (native::UseFast(c, 0x##VA, Native_##VA##_x87))                  \
       Native_##VA(c);                                                   \
     else                                                                \
       f_##VA##_lifted(c);                                               \
@@ -687,8 +720,8 @@ void f_004151B0(Ctx& c) {
 NATIVE(006A0960)
 #include "render_hot.inc"
 NATIVE(00414C20)
-NATIVE(00404680)
-NATIVE(00404B60)
+// overridden in d3d9_fast.inc: NATIVE(00404680)
+// overridden in d3d9_fast.inc: NATIVE(00404B60)
 NATIVE(00ADF150)
 NATIVE(00A42930)
 NATIVE(00446F70)
@@ -1121,8 +1154,7 @@ NATIVE(00CF931C)
 #define PTX_NATIVE(VA)                                                  \
   void f_##VA##_lifted(Ctx& c);                                         \
   void f_##VA(Ctx& c) {                                                 \
-    static const bool on = native::On() && native::Enabled(0x##VA);     \
-    if (ptx_keyframe::On() && native::Use(c, on, Native_##VA##_x87))    \
+    if (ptx_keyframe::On() && native::UseFast(c, 0x##VA, Native_##VA##_x87)) \
       Native_##VA(c);                                                   \
     else                                                                \
       f_##VA##_lifted(c);                                               \
@@ -1133,9 +1165,12 @@ PTX_NATIVE(0068C500)
 PTX_NATIVE(0068FEA0)
 PTX_NATIVE(006929A0)
 PTX_NATIVE(006941A0)
-PTX_NATIVE(006AC720)
-PTX_NATIVE(006AC7A0)
-PTX_NATIVE(006AC8C0)
-PTX_NATIVE(006AC9C0)
+// hand-written NEON in ptx_keyframe.inc:
+// PTX_NATIVE(006AC720)
+// PTX_NATIVE(006AC7A0)
+// PTX_NATIVE(006AC8C0)
+// PTX_NATIVE(006AC9C0)
+
+#include "d3d9_fast.inc"
 
 }  // namespace recomp::gen

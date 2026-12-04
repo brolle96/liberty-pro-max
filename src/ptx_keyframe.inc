@@ -18,7 +18,7 @@
 
 namespace ptx_keyframe {
 
-bool On() {
+inline bool On() {
   static const bool on = [] {
     const char* e = std::getenv("GTAIV_PTX");
     return !e || *e != '0';
@@ -26,7 +26,7 @@ bool On() {
   return on;
 }
 
-bool Check() {
+inline bool Check() {
   static const bool on = [] {
     const char* e = std::getenv("GTAIV_PTX_CHECK");
     return e && *e == '1';
@@ -103,6 +103,19 @@ inline bool ApplyEvolutionNeon(uint32_t evo_list_va, uint32_t group_idx, uint32_
     acc = vaddq_f32(vmulq_f32(diff, vdupq_n_f32(w)), acc);
   }
   val = vaddq_f32(acc, base);
+  return true;
+}
+
+// Helper for 00683E70 (group_idx=3, prop_id at kf_va+0x28)
+inline bool QueryKfGroup3Neon(uint32_t kf_va, float t, uint32_t evo_list_va,
+                              uint32_t evo_weights_va, float32x4_t& out) {
+  using namespace ::recomp::gen::native;
+  float32x4_t val = EvalKeyframeNeon(GPtr(kf_va), t);
+  if (evo_list_va) {
+    const uint32_t prop_id = Rd<uint32_t>(kf_va + 0x28u);
+    if (!ApplyEvolutionNeon(evo_list_va, 3u, prop_id, t, evo_weights_va, val)) return false;
+  }
+  out = val;
   return true;
 }
 #endif
@@ -412,4 +425,171 @@ void f_00690490(Ctx& c) {
     std::memcpy(r4, ref, 16);
   }
   ptx_keyframe::RecordCheck(differs, "00690490", g4, r4);
+}
+
+// 006AC720: RMPTFX scalar lerp over keyframe @ rule+0x148 (stdcall ret 0xC).
+void f_006AC720_lifted(Ctx& c);
+void f_006AC720(Ctx& c) {
+  if (!native::UseFast(c, 0x006AC720u, Native_006AC720_x87)) {
+    f_006AC720_lifted(c);
+    return;
+  }
+#if defined(__aarch64__)
+  if (ptx_keyframe::On() && __builtin_expect(!ptx_keyframe::Check(), 1)) {
+    using namespace ::recomp::gen::native;
+    const uint32_t rule = Rd<uint32_t>(c.esp + 4u);
+    const uint32_t out_va = Rd<uint32_t>(c.esp + 8u);
+    const float t = Rd<float>(c.esp + 12u);
+    const uint32_t inst = c.edi;
+    const uint32_t evo_list = c.ecx;
+    float32x4_t v;
+    if (ptx_keyframe::QueryKfGroup3Neon(rule + 0x148u, t, evo_list, inst + 0x4Cu, v)) {
+      float w = Rd<float>(0x1795120u + uint32_t(Rd<uint8_t>(inst + 0x7Cu)) * 4u);
+      if (Rd<uint8_t>(rule + 0x179u) != 0) w = Rd<float>(0xE52BD0u) - w;
+      const float v0 = vgetq_lane_f32(v, 0);
+      const float v1 = vgetq_lane_f32(v, 1);
+      Wr<float>(out_va, (v1 - v0) * w + v0);
+      c.esp += 16u;
+      return;
+    }
+  }
+#endif
+  Native_006AC720(c);
+}
+
+// 006AC7A0: RMPTFX 4-wide NEON lerp between two keyframes @ rule+0x78 and rule+0xAC (ret 0x10).
+void f_006AC7A0_lifted(Ctx& c);
+void f_006AC7A0(Ctx& c) {
+  if (!native::UseFast(c, 0x006AC7A0u, Native_006AC7A0_x87)) {
+    f_006AC7A0_lifted(c);
+    return;
+  }
+#if defined(__aarch64__)
+  if (ptx_keyframe::On() && __builtin_expect(!ptx_keyframe::Check(), 1)) {
+    using namespace ::recomp::gen::native;
+    const uint32_t rule = Rd<uint32_t>(c.esp + 4u);
+    const float t = Rd<float>(c.esp + 8u);
+    const uint32_t inst = Rd<uint32_t>(c.esp + 12u);
+    const uint32_t evo_list = Rd<uint32_t>(c.esp + 16u);
+    float* out = reinterpret_cast<float*>(GPtr(c.edi));
+    if (Rd<uint8_t>(inst + 0x71u) != 0) {
+      vst1q_f32(out, vdupq_n_f32(0.0f));
+      c.esp += 20u;
+      return;
+    }
+    float32x4_t v0, v1;
+    if (ptx_keyframe::QueryKfGroup3Neon(rule + 0x78u, t, evo_list, inst + 0x4Cu, v0) &&
+        ptx_keyframe::QueryKfGroup3Neon(rule + 0xACu, t, evo_list, inst + 0x4Cu, v1)) {
+      float w = Rd<float>(0x1795120u + uint32_t(Rd<uint8_t>(inst + 0x78u)) * 4u);
+      if (Rd<uint8_t>(rule + 0xA9u) != 0) w = Rd<float>(0xE52BD0u) - w;
+      const float32x4_t res = vaddq_f32(vmulq_f32(vsubq_f32(v1, v0), vdupq_n_f32(w)), v0);
+      vst1q_f32(out, res);
+      c.esp += 20u;
+      return;
+    }
+  }
+#endif
+  Native_006AC7A0(c);
+}
+
+// 006AC8C0: RMPTFX 4-wide NEON lerp between two keyframes @ rule+0xE0 and rule+0x114 (ret 0x14).
+void f_006AC8C0_lifted(Ctx& c);
+void f_006AC8C0(Ctx& c) {
+  if (!native::UseFast(c, 0x006AC8C0u, Native_006AC8C0_x87)) {
+    f_006AC8C0_lifted(c);
+    return;
+  }
+#if defined(__aarch64__)
+  if (ptx_keyframe::On() && __builtin_expect(!ptx_keyframe::Check(), 1)) {
+    using namespace ::recomp::gen::native;
+    const uint32_t out_vec = Rd<uint32_t>(c.esp + 4u);
+    const uint32_t out_sc  = Rd<uint32_t>(c.esp + 8u);
+    const float t          = Rd<float>(c.esp + 12u);
+    const uint32_t inst    = Rd<uint32_t>(c.esp + 16u);
+    const uint32_t evo_list = Rd<uint32_t>(c.esp + 20u);
+    const uint32_t rule    = c.edi;
+    float32x4_t v0, v1;
+    if (ptx_keyframe::QueryKfGroup3Neon(rule + 0xE0u, t, evo_list, inst + 0x4Cu, v0) &&
+        ptx_keyframe::QueryKfGroup3Neon(rule + 0x114u, t, evo_list, inst + 0x4Cu, v1)) {
+      float w = Rd<float>(0x1795120u + uint32_t(Rd<uint8_t>(inst + 0x79u)) * 4u);
+      if (Rd<uint8_t>(rule + 0x111u) != 0) w = Rd<float>(0xE52BD0u) - w;
+      const float32x4_t res = vaddq_f32(vmulq_f32(vsubq_f32(v1, v0), vdupq_n_f32(w)), v0);
+      Wr<float>(out_sc, vgetq_lane_f32(res, 3));
+      const float32x4_t vec = vsetq_lane_f32(0.0f, res, 3);
+      vst1q_f32(reinterpret_cast<float*>(GPtr(out_vec)), vec);
+      c.esp += 24u;
+      return;
+    }
+  }
+#endif
+  Native_006AC8C0(c);
+}
+
+// 006AC9C0: RMPTFX particle jitter update over keyframes @ rule+0x1E4 and rule+0x218 (ret 0x14).
+void f_006AC9C0_lifted(Ctx& c);
+void f_006AC9C0(Ctx& c) {
+  if (!native::UseFast(c, 0x006AC9C0u, Native_006AC9C0_x87)) {
+    f_006AC9C0_lifted(c);
+    return;
+  }
+#if defined(__aarch64__)
+  if (ptx_keyframe::On() && __builtin_expect(!ptx_keyframe::Check(), 1)) {
+    using namespace ::recomp::gen::native;
+    const uint32_t rule     = Rd<uint32_t>(c.esp + 4u);
+    const float dt          = Rd<float>(c.esp + 8u);
+    const uint32_t inst     = Rd<uint32_t>(c.esp + 12u);
+    const uint32_t evo_list = Rd<uint32_t>(c.esp + 16u);
+    const uint32_t axis     = Rd<uint32_t>(c.esp + 20u);
+    const uint32_t ptx      = c.edi;
+    if (Rd<uint8_t>(inst + 0x71u) != 0) {
+      c.esp += 24u;
+      return;
+    }
+    const float t = Rd<float>(ptx + 0x50u);
+    float32x4_t v0, v1;
+    if (ptx_keyframe::QueryKfGroup3Neon(rule + 0x1E4u, t, evo_list, inst + 0x4Cu, v0) &&
+        ptx_keyframe::QueryKfGroup3Neon(rule + 0x218u, t, evo_list, inst + 0x4Cu, v1)) {
+      const float r0 = Rd<float>(0x1795120u + uint32_t(Rd<uint8_t>(inst + 0x7Du)) * 4u);
+      const float one = Rd<float>(0xE52BD0u);
+      const float w0 = Rd<uint8_t>(rule + 0x215u) ? (one - r0) : r0;
+      const float w1 = Rd<uint8_t>(rule + 0x249u) ? (one - r0) : r0;
+      const float m0 = (vgetq_lane_f32(v0, 1) - vgetq_lane_f32(v0, 0)) * w0 + vgetq_lane_f32(v0, 0);
+      const float m1 = (vgetq_lane_f32(v1, 1) - vgetq_lane_f32(v1, 0)) * w1 + vgetq_lane_f32(v1, 0);
+      const float m2 = (vgetq_lane_f32(v1, 3) - vgetq_lane_f32(v1, 2)) * w1 + vgetq_lane_f32(v1, 2);
+      const float eps = Rd<float>(0xE5499Cu);
+      if (m2 > eps) {
+        // Rare 3rd jitter branch uses sqrt/rsqrt: fall back cleanly to Native_006AC9C0
+        Native_006AC9C0(c);
+        return;
+      }
+      const float half = Rd<float>(0xE7C6CCu);
+      const float scale = Rd<float>(0xE7C674u);
+      if (m0 > eps) {
+        uint8_t idx = Rd<uint8_t>(0x18CB3A3u);
+        const float n0 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        const float n1 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        const float n2 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        Wr<uint8_t>(0x18CB3A3u, idx);
+        const float k = (m0 * dt) * scale;
+        Wr<float>(ptx + 0x10u, Rd<float>(ptx + 0x10u) + Rd<float>(axis + 0u) * (k * n0));
+        Wr<float>(ptx + 0x14u, Rd<float>(ptx + 0x14u) + Rd<float>(axis + 4u) * (k * n1));
+        Wr<float>(ptx + 0x18u, Rd<float>(ptx + 0x18u) + Rd<float>(axis + 8u) * (k * n2));
+      }
+      if (m1 > eps) {
+        uint8_t idx = Rd<uint8_t>(0x18CB3A3u);
+        const float n0 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        const float n1 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        const float n2 = Rd<float>(0x1795120u + uint32_t(idx) * 4u) - half; idx = uint8_t(idx + 1u);
+        Wr<uint8_t>(0x18CB3A3u, idx);
+        const float k = (m1 * dt) * scale;
+        Wr<float>(ptx + 0x30u, Rd<float>(ptx + 0x30u) + Rd<float>(axis + 0u) * (k * n0));
+        Wr<float>(ptx + 0x34u, Rd<float>(ptx + 0x34u) + Rd<float>(axis + 4u) * (k * n1));
+        Wr<float>(ptx + 0x38u, Rd<float>(ptx + 0x38u) + Rd<float>(axis + 8u) * (k * n2));
+      }
+      c.esp += 24u;
+      return;
+    }
+  }
+#endif
+  Native_006AC9C0(c);
 }
