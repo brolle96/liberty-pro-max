@@ -32,6 +32,21 @@ index 625b8e5..3a27d8a 100644
  void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
    const CodeRange* r = &g_exe;
    if (target - r->lo >= r->size) {
+diff --git a/src/runtime/gfx/metal_archive.h b/src/runtime/gfx/metal_archive.h
+index f97efd5..ff3602b 100644
+--- a/src/runtime/gfx/metal_archive.h
++++ b/src/runtime/gfx/metal_archive.h
+@@ -95,8 +95,8 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
+     dispatch_queue_t target = nil;
+     // Saved after this many new pipelines, or this long after the last
+     // one (a save writes the run's whole shard).
+-    unsigned save_every = 128;
+-    double save_idle_s = 5.0;
++    unsigned save_every = 256;
++    double save_idle_s = 30.0;
+     // New pipelines kept to be saved at most (more are not kept: saves
+     // that keep failing must not hold every shader's library).
+     unsigned max_unsaved = 1024;
 diff --git a/src/runtime/gfx/metal_cache.h b/src/runtime/gfx/metal_cache.h
 index de9b903..9709695 100644
 --- a/src/runtime/gfx/metal_cache.h
@@ -130,7 +145,7 @@ index de9b903..9709695 100644
  // The runtime's cache folder, made if missing.
  inline std::string MetalCacheDir() {
 diff --git a/src/runtime/gfx/metal_device.mm b/src/runtime/gfx/metal_device.mm
-index f49f450..fd4cc65 100644
+index f49f450..85d0c06 100644
 --- a/src/runtime/gfx/metal_device.mm
 +++ b/src/runtime/gfx/metal_device.mm
 @@ -310,10 +310,13 @@ vertex QuadOut quad_vs(uint vid [[vertex_id]], constant float4* r [[buffer(0)]])
@@ -405,7 +420,20 @@ index f49f450..fd4cc65 100644
      shaders_.erase(it);
      bound_.pipe_set = false;
      {
-@@ -2849,10 +2913,11 @@ void DrawShader(const ShaderDraw& d) override {
+@@ -2825,6 +2889,12 @@ void DestroyShader(ShaderId sid) override {
+         else
+           ++p;
+       }
++      for (auto p = lean_pipe_started_.begin(); p != lean_pipe_started_.end();) {
++        if (p->vs == sid || p->ps == sid)
++          p = lean_pipe_started_.erase(p);
++        else
++          ++p;
++      }
+       standin_fn_.erase(sid);
+       enc_shaders_.erase(sid);
+       enc_shader_hash_.erase(sid);
+@@ -2849,10 +2919,11 @@ void DrawShader(const ShaderDraw& d) override {
  
    void RecordDraw(const ShaderDraw& d) {
      EnsureTarget();
@@ -421,7 +449,7 @@ index f49f450..fd4cc65 100644
      // The device's own lighting of the local lights (MlAt): the G-buffer
      // noted; before the first volume, lit; the volumes left out with Only.
      if (ps.light_volume_on) {
-@@ -2892,7 +2957,7 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -2892,7 +2963,7 @@ void RecordDraw(const ShaderDraw& d) {
      // The lit scene's guides at the lighting, its denoise before the
      // post-processing reads it (compute work, as the traces).
      if (dn_on_ && (ps.denoise_guides || ps.denoise_input)) DenoiseAt(d, ps);
@@ -430,7 +458,7 @@ index f49f450..fd4cc65 100644
      // Whether the draw needs the pass's depth buffer attached (BareDraw): it
      // tests or writes depth or stencil, or its pixel shader may have ray
      // queries. One that does not goes into a pass opened without the
-@@ -2904,7 +2969,7 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -2904,7 +2975,7 @@ void RecordDraw(const ShaderDraw& d) {
      // Compiled when first drawn (EnsureShader); of the pixel shader, only
      // the variant drawn (whose compile settles whether it has the ray
      // queries).
@@ -439,7 +467,7 @@ index f49f450..fd4cc65 100644
      if (!vs.fn) EnsureShader(d.vs);
      if (!drawn_ps.fn) EnsureShader(ps_id);
      // One tracing its reflections itself (the shader drawn has the ray
-@@ -2931,17 +2996,57 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -2931,17 +3002,57 @@ void RecordDraw(const ShaderDraw& d) {
      // (BareDraw) A pass open without the depth buffer ends before a draw
      // that needs it; a pass this draw opens is opened as the draw goes, and
      // remembered by the pixel shader the game named.
@@ -498,7 +526,7 @@ index f49f450..fd4cc65 100644
      if (pass_.scene && !pass_.low) frame_scene_ = true;
      // Jittered for the temporal upscaler: the scene's geometry, with the
      // decals and posters on it (MetalJitteredDraw), not full-target quads.
-@@ -2980,10 +3085,36 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -2980,10 +3091,37 @@ void RecordDraw(const ShaderDraw& d) {
      }
      pk.mask[0] = WriteMask(rs_[168]);
      for (int i = 1; i < 4; i++) pk.mask[i] = i < pass_.targets ? WriteMask(rs_[189 + i]) : 0;
@@ -523,22 +551,23 @@ index f49f450..fd4cc65 100644
 +          if (d.sampler_states[r][8] != 0) { no_bias = false; break; }
 +        }
 +      }
-+      if (no_bias) pk.lean |= kLeanPsNoBias;
-+      bool no_dtex = true;
-+      const int mask_reg = RtShadowSampler(drawn_ps.shadow_claimed, drawn_ps.shadow.mask_sampler, rt_mask_ != nil);
-+      const int refl_reg = RtShadowSampler(drawn_ps.reflection_claimed, drawn_ps.reflection.output_sampler, rt_refl_ != nil);
-+      const int ao_reg = drawn_ps.ray_occlusion && rt_ao_ ? int(drawn_ps.occlusion.occlusion_sampler) : -1;
-+      for (uint32_t r = 0; r < ps_n; r++) {
-+        if (drawn_ps.sampler_type[r] == hlsl::ParamType::Void) continue;
-+        if (int(r) == mask_reg || int(r) == refl_reg || int(r) == ao_reg) continue;
-+        if (const Tex* t = FindTex(d.textures[r]); t && t->reversed_depth) { no_dtex = false; break; }
++      bool no_dtex = no_bias;
++      if (no_dtex) {
++        const int mask_reg = RtShadowSampler(drawn_ps.shadow_claimed, drawn_ps.shadow.mask_sampler, rt_mask_ != nil);
++        const int refl_reg = RtShadowSampler(drawn_ps.reflection_claimed, drawn_ps.reflection.output_sampler, rt_refl_ != nil);
++        const int ao_reg = drawn_ps.ray_occlusion && rt_ao_ ? int(drawn_ps.occlusion.occlusion_sampler) : -1;
++        for (uint32_t r = 0; r < ps_n; r++) {
++          if (drawn_ps.sampler_type[r] == hlsl::ParamType::Void) continue;
++          if (int(r) == mask_reg || int(r) == refl_reg || int(r) == ao_reg) continue;
++          if (const Tex* t = FindTex(d.textures[r]); t && t->reversed_depth) { no_dtex = false; break; }
++        }
 +      }
-+      if (no_dtex) pk.lean |= kLeanPsNoDtex;
++      if (no_bias && no_dtex) pk.lean |= kLeanPsNoBias | kLeanPsNoDtex;
 +    }
      if (drawn_ps.rt_forward) pk.lean |= kRtForwardPs;
      BindPipeline(pk);
  
-@@ -3119,6 +3250,7 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -3119,6 +3257,7 @@ void RecordDraw(const ShaderDraw& d) {
                      int32_t(indexed ? d.min_index : 0) * int32_t(vsm.stride) + int32_t(in.offset);
        st.in[i][1] = int32_t(vsm.stride);
        st.in[i][2] = int32_t(in.type);
@@ -546,7 +575,7 @@ index f49f450..fd4cc65 100644
      }
      PixelState(st.pixel);
      ClipState(st, d, vs);
-@@ -3163,6 +3295,7 @@ void RecordDraw(const ShaderDraw& d) {
+@@ -3163,6 +3302,7 @@ void RecordDraw(const ShaderDraw& d) {
   private:
    struct Shader;  // (below)
    struct Tex;     // (below)
@@ -554,7 +583,7 @@ index f49f450..fd4cc65 100644
  
    // ---- the scene at an internal resolution, upscaled (RECOMP_UPSCALER)
  
-@@ -3237,7 +3370,7 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
+@@ -3237,7 +3377,7 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
      st.clip_mask[0] = int32_t(rs_[152] & 0x3F);
      if (st.clip_mask[0]) std::memcpy(st.clip, clip_planes_, sizeof st.clip);
      for (uint32_t r = 0; r < vs.samplers && r < 4; r++)
@@ -563,7 +592,7 @@ index f49f450..fd4cc65 100644
          st.clip_mask[2] |= int32_t(1u << r);
      st.clip_mask[1] = pass_.reversed ? 1 : 0;
      st.depth[2] = clip_bias_;
-@@ -3248,9 +3381,9 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
+@@ -3248,9 +3388,9 @@ void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
      }
      WProjection p;
      if (!PerspectiveOf(d.vs_float + wvp_reg_, &p)) return;
@@ -576,7 +605,7 @@ index f49f450..fd4cc65 100644
      // The first after a clear: the game's planes, where it knows them.
      WProjection exact;
      float n, f;
-@@ -5385,10 +5518,7 @@ void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MT
+@@ -5385,10 +5525,7 @@ void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MT
      });
    }
  
@@ -588,13 +617,16 @@ index f49f450..fd4cc65 100644
      std::vector<DepthCopy>& sizes = depth_proxies_[(__bridge void*)src];
      auto px = std::find_if(sizes.begin(), sizes.end(),
                             [&](const DepthCopy& c) { return c.tex.width == w && c.tex.height == h; });
-@@ -5399,13 +5529,51 @@ void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MT
+@@ -5399,13 +5536,51 @@ void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MT
                                                                                  mipmapped:NO];
        td.storageMode = MTLStorageModePrivate;
        td.usage = MTLTextureUsageRenderTarget;
 -      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0});
 +      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], nil, 0, 0, 1.0, 0});
-+    }
+     }
+-    if (px->frame != serial_) {
+-      px->frame = serial_;
+-      CopyDepth(src, px->tex);
 +    return *px;
 +  }
 +
@@ -610,7 +642,8 @@ index f49f450..fd4cc65 100644
 +      px.frame = serial_;
 +      px.pending_clear = 0;
 +      if (!skip_copy) CopyDepth(src, px.tex);
-+    }
+     }
+-    return px->tex;
 +    if (px.pending_clear && pending_clear) {
 +      if ((px.pending_clear & 2) && !(*pending_clear & 2)) {
 +        *pending_clear |= 2;
@@ -621,10 +654,7 @@ index f49f450..fd4cc65 100644
 +        if (clear_s) *clear_s = px.clear_stencil;
 +      }
 +      px.pending_clear = 0;
-     }
--    if (px->frame != serial_) {
--      px->frame = serial_;
--      CopyDepth(src, px->tex);
++    }
 +    if (allow_memless && pending_clear && (*pending_clear & 2)) {
 +      if (!px.memless) {
 +        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
@@ -639,13 +669,12 @@ index f49f450..fd4cc65 100644
 +        if (out_memless) *out_memless = true;
 +        return px.memless;
 +      }
-     }
--    return px->tex;
++    }
 +    return px.tex;
    }
  
    // mf: this frame's clip space to the last frame's, from the camera alone
-@@ -5684,7 +5852,9 @@ void main() {
+@@ -5684,7 +5859,9 @@ void main() {
          FatalF("gfx: compiling SMAA pass %d: %s", pass, log.c_str());
        if (!SpirvToMsl(spirv, &msl, &log)) FatalF("gfx: SMAA pass %d to MSL: %s", pass, log.c_str());
        NSError* err = nil;
@@ -656,7 +685,7 @@ index f49f450..fd4cc65 100644
        if (!lib) FatalF("gfx: SMAA pass %d MSL: %s", pass, err.localizedDescription.UTF8String);
        fn[stage] = [lib newFunctionWithName:@"main0"];
      }
-@@ -6332,6 +6502,7 @@ void DenoiseEndFrame() {
+@@ -6332,6 +6509,7 @@ void DenoiseEndFrame() {
      bool rt = false;
      bool cube = false;
      DepthId depth = 0;  // CreateDepthTexture: the depth buffer sharing `tex`
@@ -664,7 +693,7 @@ index f49f450..fd4cc65 100644
      uint64_t used = 0;  // the last frame (serial_) that drew with or into it
      bool opaque = false;  // alpha read as 1: X8R8G8B8 data uploaded as is
      // The least alpha its uploaded texels read as (MinAlpha), and whether
-@@ -6367,9 +6538,35 @@ TextureId NewTexId() {
+@@ -6367,9 +6545,35 @@ TextureId NewTexId() {
    }
    void AddTex(TextureId tid, const Tex& t) {
      Tex& e = textures_[tid] = t;
@@ -700,7 +729,7 @@ index f49f450..fd4cc65 100644
    struct Shader {
      id<MTLFunction> fn = nil;
      hlsl::Stage stage = hlsl::Stage::Vertex;
-@@ -6378,9 +6575,11 @@ void AddTex(TextureId tid, const Tex& t) {
+@@ -6378,9 +6582,11 @@ void AddTex(TextureId tid, const Tex& t) {
      uint32_t samplers = 0;  // highest register used + 1
      ShaderId without_depth = 0;  // (PixelShaderWithoutDepth)
      uint32_t float_regs = 0;
@@ -712,7 +741,7 @@ index f49f450..fd4cc65 100644
      bool blend = false;  // vertex shaders: blend weights or indices among the inputs
      // Vertex shaders: the input slots of TEXCOORD0-7 and COLOR0 (-1: none);
      // while ray tracing is on, the varying lanes moved from inputs
-@@ -6573,8 +6772,16 @@ bool Same(const Pass& o) const {
+@@ -6573,8 +6779,16 @@ bool Same(const Pass& o) const {
      uint8_t* cpu;
    };
    // A command buffer's per-draw memory: chunks used in turn.
@@ -730,7 +759,7 @@ index f49f450..fd4cc65 100644
      size_t chunk = 0, used = 0;
    };
    struct Read {
-@@ -6629,6 +6836,7 @@ void DrawInPlace(const ShaderDraw& d, const Shader& vs, MTLPrimitiveType type, u
+@@ -6629,6 +6843,7 @@ void DrawInPlace(const ShaderDraw& d, const Shader& vs, MTLPrimitiveType type, u
        st.in[i][0] = int32_t(vsm.data - shared_lo_) + int32_t(in.offset);
        st.in[i][1] = int32_t(vsm.stride);
        st.in[i][2] = int32_t(in.type);
@@ -738,7 +767,7 @@ index f49f450..fd4cc65 100644
      }
      PixelState(st.pixel);
      ClipState(st, d, vs);
-@@ -6717,23 +6925,27 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+@@ -6717,23 +6932,27 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
        return u;
      };
      Uniform(0, d.vs_float, vs.float_regs * 16, d.vs_float_version);
@@ -780,7 +809,7 @@ index f49f450..fd4cc65 100644
      PsState pst{};
      pst.alpha[0] = rs_[15] ? int32_t(rs_[25]) : 8;
      pst.alpha[1] = int32_t(rs_[24] & 0xFF);
-@@ -6744,26 +6956,42 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+@@ -6744,26 +6963,42 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
      const int mask_reg = RtShadowSampler(ps.shadow_claimed, ps.shadow.mask_sampler, rt_mask_ != nil);
      const int refl_reg = RtShadowSampler(ps.reflection_claimed, ps.reflection.output_sampler, rt_refl_ != nil);
      const int ao_reg = ps.ray_occlusion && rt_ao_ ? int(ps.occlusion.occlusion_sampler) : -1;
@@ -836,7 +865,7 @@ index f49f450..fd4cc65 100644
          SamplerKey k{};
          k.mip = 0xFF;
          k.u = k.v = k.w = uint8_t(MTLSamplerAddressModeClampToEdge);
-@@ -6774,24 +7002,19 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+@@ -6774,24 +7009,19 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
                            : int(reg) == ao_reg ? rt_ao_
                                                 : rt_refl_,
                            Sampler(k));
@@ -864,7 +893,7 @@ index f49f450..fd4cc65 100644
        const uint32_t* row = d.sampler_states ? d.sampler_states[r] : nullptr;
        const uint64_t version = d.sampler_versions ? d.sampler_versions[r] : 0;
        SlotSampler& cached = slot_sampler_[r];
-@@ -6800,21 +7023,18 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
+@@ -6800,21 +7030,18 @@ void ShaderResources(const ShaderDraw& d, const Shader& vs, const Shader& ps, co
        const bool nearest = pass_.scaled && Attached(tex);
        if (nearest || reversed) {
          SamplerKey k = D3D9Sampler(row);
@@ -893,7 +922,7 @@ index f49f450..fd4cc65 100644
      if (rt_fwd_bind_) BindForward();
    }
  
-@@ -7018,7 +7238,7 @@ void WarnUnsupportedShaderState() {
+@@ -7018,7 +7245,7 @@ void WarnUnsupportedShaderState() {
      for (const auto& [id, d] : depths_)
        if (d.tex) depth += d.tex.allocatedSize;
      for (const Arena& a : arenas_)
@@ -902,7 +931,7 @@ index f49f450..fd4cc65 100644
      char buf[224];
      std::snprintf(buf, sizeof buf, "textures %llu MB (%zu), targets %llu MB, depth %llu MB, draw data %llu MB",
                    (unsigned long long)(tex >> 20), textures_.size(), (unsigned long long)(rt >> 20),
-@@ -7117,7 +7337,7 @@ void BeginFrame() {
+@@ -7117,7 +7344,7 @@ void BeginFrame() {
      // texture uploads: hundreds of MB, several times that with DXT decoded)
      // does not keep it. Two standard chunks stay; bigger ones go.
      Arena& arena = arenas_[slot_];
@@ -911,7 +940,7 @@ index f49f450..fd4cc65 100644
      if (arena.chunks.size() > kKeptChunks) arena.chunks.resize(kKeptChunks);
      arena.chunk = arena.used = 0;
      serial_++;
-@@ -7202,8 +7422,8 @@ void EndFrame() {
+@@ -7202,8 +7429,8 @@ void EndFrame() {
      const Arena& a = arenas_[slot_];
      size_t used = a.used, capacity = 0;
      for (size_t i = 0; i < a.chunks.size(); i++) {
@@ -922,7 +951,7 @@ index f49f450..fd4cc65 100644
      }
      if (used * 4 > capacity * 3) {
        bool none;
-@@ -7365,13 +7585,13 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+@@ -7365,13 +7592,13 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
      Arena& a = arenas_[slot_];
      for (;;) {
        if (a.chunk < a.chunks.size()) {
@@ -940,7 +969,7 @@ index f49f450..fd4cc65 100644
            if (perf_) {
              pc_.arena_buffers++;
              pc_.arena_bytes += std::max(bytes, kChunk);
-@@ -7383,8 +7603,8 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+@@ -7383,8 +7610,8 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
              if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
              return {nil, 0, nullptr};
            }
@@ -951,7 +980,7 @@ index f49f450..fd4cc65 100644
            continue;
          }
          a.chunk++;
-@@ -7393,7 +7613,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+@@ -7393,7 +7620,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
        }
        if (id<MTLBuffer> ready = bytes <= kChunk ? TakeSpareChunk() : nil) {
          if (perf_) pc_.arena_ahead++;
@@ -960,7 +989,7 @@ index f49f450..fd4cc65 100644
          continue;
        }
        if (perf_) {
-@@ -7407,7 +7627,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
+@@ -7407,7 +7634,7 @@ Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
          if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
          return {nil, 0, nullptr};
        }
@@ -969,7 +998,7 @@ index f49f450..fd4cc65 100644
      }
    }
  
-@@ -7603,7 +7823,7 @@ bool MlInto() const {
+@@ -7603,7 +7830,7 @@ bool MlInto() const {
    // and, unless RECOMP_PASS_LOADS=2, no colour target that is a texture of
    // the game's (pass_.ids), which a draw after a split could sample.
    bool BareTargets() const {
@@ -978,7 +1007,7 @@ index f49f450..fd4cc65 100644
      if (pass_loads_ < 2)
        for (int i = 0; i < pass_.targets; i++)
          if (pass_.ids[i]) return false;
-@@ -7664,7 +7884,8 @@ void PassEnded() {
+@@ -7664,7 +7891,8 @@ void PassEnded() {
    // load their colour as the others.
    bool ColorLoadCandidate(const Shader& ps, bool tri, uint32_t count, bool depth_draw) const {
      if (!tri || count > 2 || depth_draw || rs_[27] || (rs_[15] && rs_[25] != 8) || ps.discards) return false;
@@ -988,7 +1017,7 @@ index f49f450..fd4cc65 100644
      if ((rs_[168] & 0xF) != 0xF) return false;
      for (int i = 1; i < pass_.targets; i++)
        if ((rs_[189 + i] & 0xF) != 0xF) return false;
-@@ -7672,23 +7893,121 @@ bool ColorLoadCandidate(const Shader& ps, bool tri, uint32_t count, bool depth_d
+@@ -7672,23 +7900,121 @@ bool ColorLoadCandidate(const Shader& ps, bool tri, uint32_t count, bool depth_d
             int(viewport_.height) >= pass_.h;
    }
  
@@ -1116,7 +1145,7 @@ index f49f450..fd4cc65 100644
      EndEncoders();
    }
  
-@@ -7717,6 +8036,8 @@ void EndEncoders() {
+@@ -7717,6 +8043,8 @@ void EndEncoders() {
      __unsafe_unretained id<MTLTexture> depth;  // nil too for a bare pass (BareDraw)
      bool stencil;
      uint32_t clear;
@@ -1125,7 +1154,7 @@ index f49f450..fd4cc65 100644
      MTLClearColor clear_color;
      double clear_depth;
      uint8_t clear_stencil;
-@@ -7732,6 +8053,20 @@ void EndEncoders() {
+@@ -7732,6 +8060,20 @@ void EndEncoders() {
    void BeginPassEncoder() {
      if (perf_) pc_.passes++;
      frame_log_counts_.passes++;
@@ -1146,7 +1175,7 @@ index f49f450..fd4cc65 100644
      if (blit_open_) Rec([this] {
        [blit_ endEncoding];
        blit_ = nil;
-@@ -7752,7 +8087,7 @@ void BeginPassEncoder() {
+@@ -7752,7 +8094,7 @@ void BeginPassEncoder() {
      pass_bare_ = bare;
      pass_has_depth_ = pass_.depth != nil;
      pass_sig_ = open_ps_ && bare_targets ? PassSig(open_ps_) : 0;
@@ -1155,7 +1184,7 @@ index f49f450..fd4cc65 100644
      if (perf_ && pass_.depth) {
        pc_.depth_passes++;
        if (bare) pc_.bare_passes++;
-@@ -7786,23 +8121,33 @@ void BeginPassEncoder() {
+@@ -7786,23 +8128,33 @@ void BeginPassEncoder() {
      }
      pd.targets = pass_.targets;
      pd.depth = pass_.depth;
@@ -1191,7 +1220,7 @@ index f49f450..fd4cc65 100644
      Rec([this, pd] {
        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
        for (int i = 0; i < pd.targets; i++) {
-@@ -7810,7 +8155,9 @@ void BeginPassEncoder() {
+@@ -7810,7 +8162,9 @@ void BeginPassEncoder() {
          a.texture = pd.color[i];
          a.level = NSUInteger(pd.level[i]);
          // A clear clears every target, as D3D9's does.
@@ -1202,7 +1231,7 @@ index f49f450..fd4cc65 100644
          a.clearColor = pd.clear_color;
          a.storeAction = MTLStoreActionStore;
        }
-@@ -7818,12 +8165,13 @@ void BeginPassEncoder() {
+@@ -7818,12 +8172,13 @@ void BeginPassEncoder() {
          rp.depthAttachment.texture = pd.depth;
          rp.depthAttachment.loadAction = (pd.clear & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
          rp.depthAttachment.clearDepth = pd.clear_depth;
@@ -1219,7 +1248,7 @@ index f49f450..fd4cc65 100644
          }
        }
        if (gp_on_) TimePass(rp, pd);
-@@ -7862,6 +8210,7 @@ void BeginPassEncoder() {
+@@ -7862,6 +8217,7 @@ void BeginPassEncoder() {
    // An encoder for the D3D targets; false if there is no colour target.
    bool BeginDraw() {
      if (!pass_.color[0]) return false;
@@ -1227,37 +1256,151 @@ index f49f450..fd4cc65 100644
      if (!enc_open_) BeginPassEncoder();
      return true;
    }
-@@ -7902,23 +8251,31 @@ PipeKey PassKey() const {
+@@ -7894,31 +8250,141 @@ PipeKey PassKey() const {
+         prebuilt_used_++;
+         if (perf_.load(std::memory_order_relaxed)) pipe_prebuilt_.fetch_add(1, std::memory_order_relaxed);
+         // (One made in the background for a draw that could not wait:
+-        // StandIn. Kept as a recipe like one compiled here.)
++        // StandIn or async lean specialization. Kept as a recipe like one compiled here.)
+         if (standin_started_.erase(k)) {
+           standin_.erase(k);
+           RecordRecipe(k);
++        } else if (lean_pipe_started_.erase(k)) {
++          RecordRecipe(k);
+         }
          return p;
        }
      }
-+    id<MTLFunction> vs = enc_shaders_.at(k.vs);
-+    if (k.lean & kLeanVs) {
-+      id<MTLFunction> vlean = VariantFn(enc_shader_hash_.at(k.vs), true, VsVariantBits(k.lean), nil);
-+      if (!vlean) {
-+        PipeKey full = k;
-+        full.lean &= uint8_t(~kLeanVs);
-+        return Pipeline(full);
-+      }
-+      vs = vlean;
-+    }
-     id<MTLFunction> ps = enc_shaders_.at(k.ps);
+-    id<MTLFunction> ps = enc_shaders_.at(k.ps);
 -    if (k.lean & kLeanPs) {
 -      id<MTLFunction> lean = FoundLean(enc_shader_hash_.at(k.ps));
 -      if (!lean) {
 -        // Not made yet: the full shader (its alpha test then ALWAYS
 -        // passes) meanwhile, not kept under this key.
-+    if (k.lean & (kLeanPs | kLeanPsNoBias | kLeanPsNoDtex)) {
-+      id<MTLFunction> plean = VariantFn(enc_shader_hash_.at(k.ps), false, PsVariantBits(k.lean), nil);
-+      if (!plean) {
-         PipeKey full = k;
+-        PipeKey full = k;
 -        full.lean &= uint8_t(~kLeanPs);
-+        full.lean &= uint8_t(~(kLeanPs | kLeanPsNoBias | kLeanPsNoDtex));
-         return Pipeline(full);
+-        return Pipeline(full);
++    const uint8_t lean_bits = k.lean & uint8_t(kLeanVs | kLeanPs | kLeanPsNoBias | kLeanPsNoDtex);
++    if (lean_bits != 0) {
++      const uint64_t vs_hash = enc_shader_hash_.at(k.vs);
++      const uint64_t ps_hash = enc_shader_hash_.at(k.ps);
++      const uint64_t akey = ArchiveKey(k);
++      const bool k_archived = archive_ && archive_->Listed(akey);
++      PipeKey base = k;
++      base.lean &= uint8_t(~(kLeanVs | kLeanPs | kLeanPsNoBias | kLeanPsNoDtex));
++      const bool base_ready =
++          pipelines_.count(base) != 0 || (archive_ && archive_->Listed(ArchiveKey(base)));
++
++      // If `k` is NOT in the binary archive yet, and an unspecialized `base` pipeline is
++      // already cached/archived, compile `k` asynchronously on AheadQueue and use `base`
++      // immediately (0.0 ms frame stall!).
++      if (!k_archived && base_ready) {
++        if (lean_pipe_started_.insert(k).second) {
++          const bool need_vs = (k.lean & kLeanVs) != 0;
++          const bool need_ps = (k.lean & (kLeanPs | kLeanPsNoBias | kLeanPsNoDtex)) != 0;
++          NSString* vsrc = nil;
++          NSString* psrc = nil;
++          {
++            std::lock_guard<std::mutex> l(lean_mu_);
++            if (need_vs) {
++              auto sit = lean_src_.find(vs_hash);
++              if (sit != lean_src_.end()) vsrc = sit->second;
++            }
++            if (need_ps) {
++              auto sit = lean_src_.find(ps_hash);
++              if (sit != lean_src_.end()) psrc = sit->second;
++            }
++          }
++          if ((!need_vs || vsrc) && (!need_ps || psrc)) {
++            MTLRenderPipelineDescriptor* pd = Describe(k, enc_shaders_.at(k.vs), enc_shaders_.at(k.ps));
++            id<MTLDevice> dev = dev_;
++            std::mutex* mu = &prebuilt_mu_;
++            auto* done = &prebuilt_;
++            std::atomic<bool>* closing = &closing_;
++            std::shared_ptr<PipelineArchive> archive = archive_;
++            const uint8_t vbits = VsVariantBits(k.lean), pbits = PsVariantBits(k.lean);
++            Ahead(ps_hash, ^{
++              if (closing->load()) return;
++              if (need_vs) {
++                id<MTLFunction> vf = VariantFn(vs_hash, true, vbits, vsrc);
++                if (!vf || closing->load()) return;
++                pd.vertexFunction = vf;
++              }
++              if (need_ps) {
++                id<MTLFunction> pf = VariantFn(ps_hash, false, pbits, psrc);
++                if (!pf || closing->load()) return;
++                pd.fragmentFunction = pf;
++              }
++              NSError* err = nil;
++              id<MTLRenderPipelineState> p = archive ? archive->Build(pd, akey, &err)
++                                                     : [dev newRenderPipelineStateWithDescriptor:pd error:&err];
++              if (!p) return;
++              std::lock_guard<std::mutex> l(*mu);
++              (*done)[k] = p;
++            });
++          }
++        }
++        return Pipeline(base);
++      }
++
++      // Either `k` IS in the binary archive (~0.1 ms load) or neither `k` nor `base` has
++      // ever been compiled: resolve lean shader functions and build `k` once (never double-compile).
++      id<MTLFunction> vfn = enc_shaders_.at(k.vs);
++      if (k.lean & kLeanVs) {
++        id<MTLFunction> vf = VariantFn(vs_hash, true, VsVariantBits(k.lean), nil);
++        if (!vf) {
++          PipeKey full = k;
++          full.lean &= uint8_t(~kLeanVs);
++          return Pipeline(full);
++        }
++        vfn = vf;
++      }
++      id<MTLFunction> pfn = enc_shaders_.at(k.ps);
++      if (k.lean & (kLeanPs | kLeanPsNoBias | kLeanPsNoDtex)) {
++        id<MTLFunction> pf = VariantFn(ps_hash, false, PsVariantBits(k.lean), nil);
++        if (!pf) {
++          PipeKey full = k;
++          full.lean &= uint8_t(~(kLeanPs | kLeanPsNoBias | kLeanPsNoDtex));
++          return Pipeline(full);
++        }
++        pfn = pf;
++      }
++      if (id<MTLRenderPipelineState> s = StandIn(k, pfn)) return s;
++      @autoreleasepool {
++        MTLRenderPipelineDescriptor* pd = Describe(k, vfn, pfn);
++        NSError* err = nil;
++        const auto t0 = std::chrono::steady_clock::now();
++        bool archived = false;
++        id<MTLRenderPipelineState> p = archive_ ? archive_->Build(pd, akey, &err, &archived)
++                                                : [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
++        if (!p) p = PlainPipeline(k, err);
++        if (!p) FatalF("gfx: render pipeline: %s", err.localizedDescription.UTF8String);
++        const double ms =
++            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        if (archived) {
++          pipelines_[k] = p;
++          RecordRecipe(k);
++          return p;
++        }
++        if (ms > 2)
++          std::fprintf(stderr, "gfx: pipeline %zu compiled in %.1f ms (%zu built ahead so far)\n",
++                       pipelines_.size() + 1, ms, prebuilt_used_);
++        if (perf_.load(std::memory_order_relaxed)) {
++          const uint64_t ns = uint64_t(ms * 1e6);
++          pipe_compiles_.fetch_add(1, std::memory_order_relaxed);
++          pipe_ns_.fetch_add(ns, std::memory_order_relaxed);
++          uint64_t m = pipe_max_ns_.load(std::memory_order_relaxed);
++          while (ns > m && !pipe_max_ns_.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {
++          }
++        }
++        pipelines_[k] = p;
++        RecordRecipe(k);
++        return p;
        }
 -      ps = lean;
-+      ps = plean;
      }
++    id<MTLFunction> vs = enc_shaders_.at(k.vs);
++    id<MTLFunction> ps = enc_shaders_.at(k.ps);
      // A pixel shader with ray queries takes seconds to compile: made in the
      // background, the draws meanwhile with its plain MSL (nothing traced).
      if (id<MTLRenderPipelineState> s = StandIn(k, ps)) return s;
@@ -1267,7 +1410,7 @@ index f49f450..fd4cc65 100644
        NSError* err = nil;
        const auto t0 = std::chrono::steady_clock::now();
        bool archived = false;
-@@ -8114,21 +8471,37 @@ static Recipe RecipeOf(uint64_t vs, uint64_t ps, const PipeKey& k) {
+@@ -8114,21 +8580,59 @@ static Recipe RecipeOf(uint64_t vs, uint64_t ps, const PipeKey& k) {
      return [dev newLibraryWithSource:@(msl.c_str()) options:lean ? MslOptions(true) : nil error:error];
    }
  
@@ -1277,6 +1420,28 @@ index f49f450..fd4cc65 100644
 -    if (id<MTLFunction> fn = FoundLean(hash)) return fn;
 +  static uint64_t VariantKey(uint64_t hash, bool vertex, uint8_t bits) {
 +    return hash * 16u + (vertex ? 8u : 0u) + (bits & 7u);
++  }
++
++  // Non-blocking lookup of a lean shader variant: returns it if already compiled,
++  // otherwise queues compilation on AheadQueue and returns nil (zero frame stall).
++  id<MTLFunction> TryVariantFn(uint64_t hash, bool vertex, uint8_t bits) {
++    const uint64_t key = VariantKey(hash, vertex, bits);
++    NSString* src = nil;
++    {
++      std::lock_guard<std::mutex> l(lean_mu_);
++      auto it = lean_.find(key);
++      if (it != lean_.end()) return it->second;
++      auto sit = lean_src_.find(hash);
++      if (sit == lean_src_.end()) return nil;
++      if (!variant_inflight_.insert(key).second) return nil;
++      src = sit->second;
++    }
++    std::atomic<bool>* closing = &closing_;
++    Ahead(hash, ^{
++      if (closing->load()) return;
++      VariantFn(hash, vertex, bits, src);
++    });
++    return nil;
 +  }
 +
 +  // The lean variant of the shader of `hash` (MSL `src` or cached in lean_src_),
@@ -1312,7 +1477,7 @@ index f49f450..fd4cc65 100644
      return it == lean_.end() ? nil : it->second;
    }
  
-@@ -8266,6 +8639,36 @@ static dispatch_queue_t AheadQueue() {
+@@ -8266,6 +8770,36 @@ static dispatch_queue_t AheadQueue() {
    void FirstScene() {
      const uint32_t n = frame_depth_draws_;
      frame_depth_draws_ = 0;
@@ -1349,7 +1514,7 @@ index f49f450..fd4cc65 100644
      if (first_scene_ || n < kSceneDraws) return;
      first_scene_ = true;
      ahead_boost_ = false;  // the work ahead back to background priority
-@@ -8364,32 +8767,51 @@ void PrebuildFor(uint64_t hash) {
+@@ -8364,32 +8898,51 @@ void PrebuildFor(uint64_t hash) {
        // (Recorded with the ray queries or without: drawn now the same way,
        // else no draw would find it.)
        if (bool(k.lean & kRtForwardPs) != shaders_.at(k.ps).rt_forward) continue;
@@ -1414,7 +1579,7 @@ index f49f450..fd4cc65 100644
          }
          NSError* err = nil;
          id<MTLRenderPipelineState> p = archive ? archive->Build(pd, archive_key, &err)
-@@ -8522,7 +8944,10 @@ void VertexBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off) {
+@@ -8522,7 +9075,10 @@ void VertexBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off) {
      if (bound_.vbuf[index] == p) {
        if (bound_.voff[index] != off) Rec([this, off, i] { [enc_ setVertexBufferOffset:off atIndex:i]; });
      } else {
@@ -1426,7 +1591,7 @@ index f49f450..fd4cc65 100644
      }
      bound_.vbuf[index] = p;
      bound_.voff[index] = off;
-@@ -8534,7 +8959,10 @@ void FragmentBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off)
+@@ -8534,7 +9090,10 @@ void FragmentBuffer(int index, __unsafe_unretained id<MTLBuffer> b, size_t off)
      if (bound_.fbuf[index] == p) {
        if (bound_.foff[index] != off) Rec([this, off, i] { [enc_ setFragmentBufferOffset:off atIndex:i]; });
      } else {
@@ -1438,7 +1603,7 @@ index f49f450..fd4cc65 100644
      }
      bound_.fbuf[index] = p;
      bound_.foff[index] = off;
-@@ -8587,16 +9015,18 @@ void TextureAndSampler(bool vertex, uint32_t reg, __unsafe_unretained id<MTLText
+@@ -8587,16 +9146,18 @@ void TextureAndSampler(bool vertex, uint32_t reg, __unsafe_unretained id<MTLText
      void*& bt = vertex ? bound_.vtex[reg] : bound_.ftex[reg];
      void*& bs = vertex ? bound_.vsmp[reg] : bound_.fsmp[reg];
      if (bt != tp) {
@@ -1463,7 +1628,19 @@ index f49f450..fd4cc65 100644
        });
        bs = sp;
      }
-@@ -8771,10 +9201,15 @@ void Upload(Tex& t, int slice, int level, const Rect& c, const void* src, uint32
+@@ -8665,8 +9226,9 @@ void Upload(Tex& t, int slice, int level, const Rect& c, const void* src, uint32
+       const int w = c.right - c.left, h = c.bottom - c.top;
+       const auto* s = static_cast<const uint8_t*>(src);
+       // The ray-traced scene's alpha (RtShadersOf): a texture whose every
+-      // texel passes a draw's alpha test is traced as opaque.
+-      if (!t.rt) {
++      // texel passes a draw's alpha test is traced as opaque. Skip full-CPU
++      // texel scanning when ray tracing is off to prevent texture-streaming hitches.
++      if (!t.rt && rt_) {
+         t.alpha_lo = std::min(t.alpha_lo, MinAlpha(s, pitch, fmt, w, h));
+         if (level == 0 && slice == 0 && c.left == 0 && c.top == 0 && w == std::max(1, t.w) && h == std::max(1, t.h))
+           t.alpha_whole = true;
+@@ -8771,10 +9333,15 @@ void Upload(Tex& t, int slice, int level, const Rect& c, const void* src, uint32
    void DrawQuad(id<MTLRenderCommandEncoder> e, MTLPixelFormat pf, id<MTLTexture> src, int level,
                  float sw, float sh, const Rect& sr, float dw, float dh, const Rect& dr, bool linear,
                  const OutputCurve& curve = {}) {
@@ -1480,7 +1657,7 @@ index f49f450..fd4cc65 100644
      k.color[0] = uint16_t(pf);
      k.src = k.src_a = uint8_t(MTLBlendFactorOne);
      k.dst = k.dst_a = uint8_t(MTLBlendFactorZero);
-@@ -8896,21 +9331,37 @@ void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_pre
+@@ -8896,21 +9463,37 @@ void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_pre
        FrameLogLine("s 0");
        return;
      }
@@ -1528,7 +1705,7 @@ index f49f450..fd4cc65 100644
      // When the display really showed it (what Metal's HUD graphs).
      std::mutex* mu = &shown_mu_;
      std::vector<double>* shown = &shown_;
-@@ -9079,6 +9530,17 @@ bool DrawScissor(MTLScissorRect* s) const {
+@@ -9079,6 +9662,17 @@ bool DrawScissor(MTLScissorRect* s) const {
    static constexpr size_t kTimedPasses = 256;
    bool gp_on_ = false;
    bool gp_report_ = false;  // RECOMP_GPU_PASSES itself: the report (gp_on_ without it: the frame log's times)
@@ -1546,7 +1723,15 @@ index f49f450..fd4cc65 100644
    std::vector<PassTimes> gp_;
    size_t gp_slot_ = 0;  // encoding thread
    std::mutex gp_mu_;
-@@ -9588,7 +10050,11 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
+@@ -9572,6 +10166,7 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
+   std::unordered_map<PipeKey, id<MTLRenderPipelineState>, BytesHash<PipeKey>> standin_;
+   std::unordered_map<ShaderId, id<MTLFunction>> standin_fn_;
+   std::unordered_set<PipeKey, BytesHash<PipeKey>> standin_started_;
++  std::unordered_set<PipeKey, BytesHash<PipeKey>> lean_pipe_started_;
+   std::atomic<uint64_t> standin_made_{0};
+   std::atomic<uint64_t> fwd_pipe_plain_{0};
+   // The colour target of the pass the last snapshot was taken in (its
+@@ -9588,7 +10183,11 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
    std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> depth_copy_pipes_;
    struct DepthCopy {
      id<MTLTexture> tex = nil;
@@ -1558,7 +1743,7 @@ index f49f450..fd4cc65 100644
    };
    std::unordered_map<void*, std::vector<DepthCopy>> depth_proxies_;  // by the scaled depth buffer
    id<MTLTexture> low_color_ = nil;  // the composite at the internal resolution
-@@ -9652,6 +10118,7 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
+@@ -9652,6 +10251,7 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
    // to kBareAfter, or kPassNeedsDepth).
    int pass_loads_ = 1;
    bool pass_bare_ = false, bare_next_ = false;
@@ -1566,17 +1751,18 @@ index f49f450..fd4cc65 100644
    ShaderId open_ps_ = 0;
    uint64_t pass_sig_ = 0;
    bool pass_has_depth_ = false, pass_depth_used_ = false;
-@@ -9682,7 +10149,8 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
+@@ -9682,7 +10282,9 @@ void ReportPassTimes(PassTimes* p, double busy_s, uint64_t serial, bool presente
    std::mutex recipe_mu_;
    std::unordered_set<uint64_t> recipe_known_;
    std::mutex lean_mu_;
 -  std::unordered_map<uint64_t, id<MTLFunction>> lean_;  // by Shader::hash (Lean)
 +  std::unordered_map<uint64_t, id<MTLFunction>> lean_;  // by VariantKey(hash, vertex, bits)
 +  std::unordered_map<uint64_t, NSString*> lean_src_;    // by Shader::hash (with MetalLeanMacros)
++  std::unordered_set<uint64_t> variant_inflight_;       // by VariantKey, queued on AheadQueue
    std::string recipe_path_;
    std::shared_ptr<PipelineArchive> archive_;  // set in Init; null: none
    FILE* recipe_file_ = nullptr;
-@@ -9973,6 +10441,8 @@ void StopDisplayLink() {
+@@ -9973,6 +10575,8 @@ void StopDisplayLink() {
  
    // The pass and its pending whole-target clear (flags as Clear's).
    Pass pass_;
@@ -1585,7 +1771,7 @@ index f49f450..fd4cc65 100644
    uint32_t clear_flags_ = 0;
    float clear_rgba_[4] = {0, 0, 0, 1};
    MTLClearColor clear_color_ = {0, 0, 0, 1};
-@@ -9997,6 +10467,8 @@ void StopDisplayLink() {
+@@ -9997,6 +10601,8 @@ void StopDisplayLink() {
    std::vector<TextureId> free_tex_ids_;
    std::unordered_map<DepthId, Depth> depths_;
    std::unordered_map<ShaderId, Shader> shaders_;
@@ -2279,6 +2465,19 @@ index 0000000..6d254f2
 +}
 +
 +}  // namespace recomp::gfx
+diff --git a/src/runtime/gfx/prewarm.h b/src/runtime/gfx/prewarm.h
+index 2fcab6f..09c5944 100644
+--- a/src/runtime/gfx/prewarm.h
++++ b/src/runtime/gfx/prewarm.h
+@@ -64,7 +64,7 @@ PrewarmResult PrewarmCaches(const PrewarmProgress& progress, const std::atomic<b
+ // Work and handoff limits: saved after save_every new pipelines; at most
+ // max_unsaved waiting to be saved. Tests can override the platform defaults.
+ struct PrewarmArchiveLimits {
+-  unsigned save_every = 64, max_unsaved = 1024;
++  unsigned save_every = 256, max_unsaved = 1024;
+   unsigned workers = 0;  // 0: automatic, 1: lower mobile memory pressure
+   bool drain_on_close = false;  // same-process handoff, including cancellation
+ };
 diff --git a/src/runtime/gfx/prewarm.mm b/src/runtime/gfx/prewarm.mm
 index 6644ed1..f8a09fd 100644
 --- a/src/runtime/gfx/prewarm.mm
