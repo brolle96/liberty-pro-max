@@ -347,6 +347,8 @@ class Walk:
         self.fk.setdefault(t, set()).add(self.flags)
         if t in self.kept and self.kept[t] != self.flags and not self.tolerant:
             fail(a, f'flags differ on the way to {t:08X}, used there')
+        if t in self.at and self.after_call and self.fd == 0 and self.at[t][2] == 1:
+            self.st(a, 0)
         st = (self.base, self.sd, self.fd) if local else ('guest', 0, self.fd)
         if t in self.at and self.at[t] != st and not self.tolerant:
             fail(a, f'esp differs on the way to {t:08X}')
@@ -810,6 +812,11 @@ class Walk:
         if mn == 'fld':
             if sti(o[0]) is not None:
                 self.push(a, self.st(a, sti(o[0])))
+            elif o[0].startswith('qword ptr'):
+                self.x87 = True
+                k_m, e_m, _ = self.mem(a, o[0])
+                ld64 = self.frd(k_m, e_m, 'double')
+                self.push(a, f'XF({ld64})' if self.use_xf else f'U(float({ld64}))')
             else:
                 v = m32(o[0])
                 self.push(a, f'XF(F({v}))' if self.use_xf else v)

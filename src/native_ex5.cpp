@@ -1,6 +1,7 @@
 // Expanded PGO-ranked native translations (shard 5, toggleable via GTAIV_NATIVE_EX2=0).
 #pragma clang fp contract(off)
 
+#include "gtav_audio/gtav_audio.h"
 #include "native.h"
 
 namespace recomp::gen {
@@ -319,7 +320,19 @@ NATIVE_EX2(0063DDF0)
 NATIVE_EX2(00796E40)
 NATIVE_EX2(0095F5A0)
 NATIVE_EX2(008E01A0)
-NATIVE_EX2(008340E0)
+void f_008340E0_lifted(Ctx& c);
+void f_008340E0(Ctx& c) {
+  // When Tier 2 GTA V door SFX is active for the player's car, skip GTA IV's stock
+  // door open/slam routine (stdcall ret 0x4 -> esp += 8) so door slams never play twice!
+  if (gtav_audio::ShouldMuteStockDoors(c.ecx)) {
+    c.esp += 8u;
+    return;
+  }
+  if (NativeEx2On() && native::UseFast(c, 0x008340E0, Native_008340E0_x87))
+    Native_008340E0(c);
+  else
+    f_008340E0_lifted(c);
+}
 NATIVE_EX2(00B6C180)
 NATIVE_EX2(008C7CE0)
 NATIVE_EX2(00BE88D0)

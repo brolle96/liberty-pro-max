@@ -43,6 +43,16 @@ if(TARGET gtaiv_lifted)
     src/saves.cpp
     src/pad_feedback.cpp
     src/spatial_audio.cpp
+    src/gtav_audio/gtav_audio_hooks.cpp
+    src/gtav_audio/rpf7_reader.cpp
+    src/gtav_audio/awc_loader.cpp
+    src/gtav_audio/rel_loader.cpp
+    src/gtav_audio/granular_voice.cpp
+    src/gtav_audio/vehicle_map.cpp
+    src/gtav_audio/mech_layers.cpp
+    src/gtav_audio/spatial_dsp.cpp
+    src/gtav_audio/vehicle_sfx.cpp
+    src/gtav_audio/mixer_source.cpp
     src/rt_cascades.cpp
     src/rt_lights.cpp
     src/siren_lights.cpp
@@ -66,17 +76,19 @@ if(TARGET gtaiv_lifted)
   endif()
   # The game's hot functions translated to C++ by tools/x86n.py from the
   # player's GTAIV.exe (tools/lift.sh writes them to generated/native/).
-  target_include_directories(gtaiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+  target_include_directories(gtaiv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+                                           "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_sources(gtaiv PRIVATE src/achievements.cpp src/achievement_runtime.cpp)
   if(APPLE)
     target_sources(gtaiv PRIVATE src/achievement_overlay.mm)
     target_link_libraries(gtaiv PRIVATE
       "-framework CoreText" "-framework CoreGraphics" "-framework AudioToolbox")
   endif()
+  find_package(ZLIB REQUIRED)
   target_link_libraries(gtaiv PRIVATE recomp_runtime recomp_dsound recomp_bink
                         recomp_dinput8 recomp_xinput recomp_d3d9 recomp_xlive
                         recomp_dbghelp recomp_wmvcore
-                        recomp_gfx)  # gfx::ExactTargetScope, which src/fixes.cpp holds
+                        recomp_gfx ZLIB::ZLIB)  # gfx::ExactTargetScope, which src/fixes.cpp holds
   set_target_properties(gtaiv PROPERTIES ENABLE_EXPORTS ON)  # names in fault backtraces
   if(APPLE)
     # The system's preferred languages (main.cpp).
@@ -188,6 +200,24 @@ if(GTAIV_TESTS AND NOT RECOMP_IOS)
   add_executable(gtaiv_spatial_audio_test tests/spatial_audio_test.cpp)
   target_include_directories(gtaiv_spatial_audio_test PRIVATE src)
   add_test(NAME spatial_audio COMMAND gtaiv_spatial_audio_test)
+  find_package(ZLIB REQUIRED)
+  add_executable(gtaiv_gtav_audio_test tests/gtav_audio_test.cpp
+                 src/gtav_audio/rpf7_reader.cpp
+                 src/gtav_audio/awc_loader.cpp
+                 src/gtav_audio/rel_loader.cpp
+                 src/gtav_audio/granular_voice.cpp
+                 src/gtav_audio/vehicle_map.cpp
+                 src/gtav_audio/mech_layers.cpp
+                 src/gtav_audio/spatial_dsp.cpp
+                 src/gtav_audio/vehicle_sfx.cpp)
+  target_include_directories(gtaiv_gtav_audio_test PRIVATE src)
+  target_link_libraries(gtaiv_gtav_audio_test PRIVATE ZLIB::ZLIB)
+  target_compile_features(gtaiv_gtav_audio_test PRIVATE cxx_std_20)
+  if(NOT MSVC)
+    target_compile_options(gtaiv_gtav_audio_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+    target_link_options(gtaiv_gtav_audio_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME gtav_audio COMMAND gtaiv_gtav_audio_test)
   add_executable(gtaiv_achievements_test tests/achievements_test.cpp src/achievements.cpp)
   target_include_directories(gtaiv_achievements_test PRIVATE src)
   target_compile_features(gtaiv_achievements_test PRIVATE cxx_std_20)

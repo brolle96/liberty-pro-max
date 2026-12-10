@@ -277,6 +277,8 @@ const Fix kFixes[] = {
     {@"PadIcons", "GTAIV_PAD_ICONS", @"Pad icons: PlayStation, Xbox One and Switch buttons on screen, for the first connected pad (needs their textures in the update folder)", false, true},
     {@"PadFeedback", "GTAIV_PAD_FEEDBACK", @"DualSense: adaptive triggers when driving and with a gun in hand, light bar flashes red and blue while wanted", false, true},
     {@"SpatialAudio", "GTAIV_SPATIAL_AUDIO", @"Spatial Audio: the game's 5.1 sound around your head, with head tracking on AirPods", true, true},
+    {@"GtavAudio", "GTAIV_GTAV_AUDIO", @"GTA V Vehicle Audio (experimental): granular engine synth and telemetry hooks", false, true},
+    {@"GtavAudioTier2", "GTAIV_GTAV_AUDIO_TIER2", @"GTA V Tier 2 Vehicle SFX: doors, suspension, handbrake, indicator clicks and wet spray (needs GTA V Vehicle Audio)", true, true},
     {@"PhoneCheats", "GTAIV_PHONE_CHEATS", @"Phone cheats: beta gloves (458-555-0100), beta hair (288-555-0100)", false, true},
     {@"PlayerFullDamage", "GTAIV_PLAYER_FULL_DAMAGE", @"Full damage: the player takes bullet damage ×3, explosion, fire and thrown object damage ×1.5", false, true},
     {@"Achievements", "GTAIV_ACHIEVEMENTS", @"Achievements (local)", false, true},

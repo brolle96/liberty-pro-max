@@ -39,6 +39,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "gtav_audio/gtav_audio.h"
 #include "hook_util.h"
 #include "option.h"
 #include "runtime/lifted.h"
@@ -493,6 +494,7 @@ void hook_00A7CFC9(Ctx& c) { LoadSs(c.xmm[0], g_spring_fixed_step ? 1.0f / 30.0f
 void hook_00A7D08A(Ctx& c) { LoadSs(c.xmm[3], g_spring_fixed_step ? 30.0f : RdF32(0x010FCB78)); }
 
 void f_00A7CFC0(Ctx& c) {
+  gtav_audio::StampBonnetCamFrame(Rd32(0x010FCC30));
   static const bool on = OptionOn("GTAIV_HOOD_CAMERA", true);
   if (!on) return f_00A7CFC0_lifted(c);
   static std::unordered_map<uint32_t, Spring> springs;  // by camera (main thread only)

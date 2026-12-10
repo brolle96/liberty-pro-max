@@ -1,0 +1,84 @@
+// Tier 2 non-engine GTA V vehicle SFX engine (Milestone 6):
+// Plays real decoded waves from banks/resident/vehicles.awc (doors, boot,
+// suspension thumps, jump landings, handbrake, indicator relay clicks,
+// real GTA V dump valve & exhaust pops) plus wet-road spray & brake squeal.
+// Real-time safe: ZERO heap allocations, ZERO locks inside RenderAdd().
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "awc_loader.h"
+#include "rel_loader.h"
+#include "telemetry_bus.h"
+
+namespace gtav_audio {
+
+class VehicleSfxEngine {
+ public:
+  VehicleSfxEngine() = default;
+
+  // Bind immutable decoded resident/vehicles.awc bank (zero allocations).
+  void AttachResidentBank(std::shared_ptr<const AwcBank> bank);
+  void Reset();
+
+  bool IsReady() const { return bank_ != nullptr; }
+
+  // Update edge triggers from player telemetry and additively mix Tier 2 SFX into
+  // stereo cabin/exterior output (l_inout, r_inout) with zero heap allocations.
+  void RenderAdd(const VehicleTelemetry& player,
+                 const WorldAudioState& world,
+                 const Tier2SfxBankRefs* refs,
+                 float master_gain,
+                 uint32_t sample_rate,
+                 float* l_inout,
+                 float* r_inout,
+                 size_t frames,
+                 bool enable_doors = false);
+
+  uint32_t ActiveVoiceCount() const;
+  uint32_t TriggerCount() const { return trigger_count_; }
+
+ private:
+  static constexpr size_t kMaxVoices = 12;
+
+  struct OneShotVoice {
+    const AwcStreamData* stream = nullptr;
+    double read_pos = 0.0;
+    double step = 1.0;
+    float gain_l = 0.0f;
+    float gain_r = 0.0f;
+    bool active = false;
+  };
+
+  void TriggerFromList(const std::vector<uint32_t>& ids, float gain, float pan,
+                       float pitch_jitter, uint32_t out_rate);
+  float RandFloat();
+
+  std::shared_ptr<const AwcBank> bank_;
+  std::array<OneShotVoice, kMaxVoices> voices_{};
+
+  // Edge-detection state for the current player vehicle.
+  uint32_t tracked_handle_ = ~0u;
+  uint8_t prev_door_mask_ = 0;
+  uint8_t prev_wheels_on_ground_ = 4;
+  bool prev_handbrake_ = false;
+  bool prev_indicator_blink_ = false;
+  float prev_susp_comp_ = 0.0f;
+  float airborne_sec_ = 0.0f;
+  float susp_cooldown_ = 0.0f;
+  float handbrake_cooldown_ = 0.0f;
+  std::array<float, 6> door_cooldown_{};
+
+  // Continuous wet-road tire spray & subtle brake squeal filter state.
+  float spray_lp1_ = 0.0f;
+  float spray_lp2_ = 0.0f;
+  double squeal_phase_ = 0.0;
+
+  uint32_t rng_ = 0x517CC1B7u;
+  uint32_t trigger_count_ = 0;
+};
+
+}  // namespace gtav_audio

@@ -1,6 +1,7 @@
 // Expanded PGO-ranked native translations (shard 7, toggleable via GTAIV_NATIVE_EX2=0).
 #pragma clang fp contract(off)
 
+#include "gtav_audio/gtav_audio.h"
 #include "native.h"
 
 namespace recomp::gen {
@@ -208,7 +209,16 @@ NATIVE_EX2(00CB1CB0)
 NATIVE_EX2(00793B60)
 NATIVE_EX2(007929D0)
 NATIVE_EX2(00409860)
-NATIVE_EX2(0082B540)
+void f_0082B540_lifted(Ctx& c);
+void f_0082B540(Ctx& c) {
+  const uint32_t audio_entity = c.ecx;
+  const uint32_t vars_ptr = native::Rd<uint32_t>(c.esp + 4u);
+  if (NativeEx2On() && native::UseFast(c, 0x0082B540, Native_0082B540_x87))
+    Native_0082B540(c);
+  else
+    f_0082B540_lifted(c);
+  gtav_audio::OnPopulateVehicleVariables(c, audio_entity, vars_ptr);
+}
 NATIVE_EX2(007B3DE0)
 NATIVE_EX2(00907190)
 NATIVE_EX2(00D060AF)

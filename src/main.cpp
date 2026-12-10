@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "game_args.h"
+#include "gtav_audio/gtav_audio.h"
 #include "language.h"
 #include "light_volume_tokens.h"
 #include "occlusion_tokens.h"
@@ -338,6 +339,8 @@ int main(int argc, char** argv) {
   game.send_message = GtaivSendMessage;
   // Threads by what they do, not by the game's priorities (threads.cpp).
   game.thread_qos = GtaivThreadQos;
+  // GTA V granular vehicle audio sidecar (src/gtav_audio/).
+  recomp::gen::gtav_audio::Init();
   // The game's reads of its install files: the player's mods first
   // (mods.cpp), then the update folder (update_folder.cpp: FusionFix's data),
   // then the install itself.
@@ -416,6 +419,7 @@ int main(int argc, char** argv) {
     WriteProfile();
 #endif
     recomp::gen::GtaivPadFeedbackExit();
+    recomp::gen::gtav_audio::Shutdown();
     GtaivCloudSavesFlush();
     GtaivSyncSaves("after the game");
   };
@@ -427,6 +431,7 @@ int main(int argc, char** argv) {
     WriteProfile();
 #endif
     recomp::gen::GtaivPadFeedbackExit();
+    recomp::gen::gtav_audio::Shutdown();
     GtaivCloudSavesFlush();
   };
 #else
@@ -435,6 +440,7 @@ int main(int argc, char** argv) {
     WriteProfile();
 #endif
     recomp::gen::GtaivPadFeedbackExit();
+    recomp::gen::gtav_audio::Shutdown();
   };
 #endif
 #if defined(__APPLE__) && !TARGET_OS_TV
