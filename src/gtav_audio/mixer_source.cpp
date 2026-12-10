@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "awc_loader.h"
+#include "dat10_vm.h"
 #include "granular_voice.h"
 #include "gtav_audio.h"
 #include "mech_layers.h"
@@ -37,6 +38,8 @@ using ::gtav_audio::AwcBank;
 using ::gtav_audio::CabinLowPass;
 using ::gtav_audio::ComputeDualEmitterSpatial;
 using ::gtav_audio::ComputeTunnelWetness;
+using ::gtav_audio::Dat10RuntimeVars;
+using ::gtav_audio::Dat10SynthVm;
 using ::gtav_audio::DualEmitterSpatial;
 using ::gtav_audio::GranularControlInput;
 using ::gtav_audio::GranularEngineVoice;
@@ -109,6 +112,12 @@ struct BankManager {
   // Shared Tier 2 resident/vehicles.awc bank (loaded once asynchronously on worker startup).
   std::shared_ptr<const AwcBank> resident_vehicles_bank;
   std::atomic<bool> resident_ready{false};
+
+  // Lock-free 16-slot SPSC ring for Phase B intercepted door events (bank_id << 8 | kind).
+  static constexpr uint32_t kDoorRingMask = 15u;
+  std::array<std::atomic<uint32_t>, 16> door_ring{};
+  std::atomic<uint32_t> door_write{0};
+  std::atomic<uint32_t> door_read{0};
 
   std::mutex queue_mu;
   std::condition_variable queue_cv;
@@ -274,6 +283,20 @@ class GranularEngineSource final : public recomp::audio::Source {
           active_bank_id_ = want_id;
           active_profile_ = prof;
           player_mech_.Reset();
+          // Bind Rockstar's Dat10Synth submix EQ/saturation programs for this car!
+          engine_dat10_.Unbind();
+          exhaust_dat10_.Unbind();
+          if (prof && Dat10SubmixEnabled()) {
+            const auto& rs = g_mgr.map.RelStore();
+            if (prof->engine_synth_def != 0) {
+              engine_dat10_.Bind(rs.FindDat10Synth(prof->engine_synth_def),
+                                 rs.FindDat10Preset(prof->engine_synth_preset));
+            }
+            if (prof->exhaust_synth_def != 0) {
+              exhaust_dat10_.Bind(rs.FindDat10Synth(prof->exhaust_synth_def),
+                                  rs.FindDat10Preset(prof->exhaust_synth_preset));
+            }
+          }
         }
       }
     }
@@ -324,8 +347,14 @@ class GranularEngineSource final : public recomp::audio::Source {
     m_ctrl.gear = snap.player.gear;
     m_ctrl.engine_on = player_playable;
     m_ctrl.rev_limiter_active = player_revlim;
+    const bool use_real_bov = sfx_attached_ && active_profile_ &&
+                              !active_profile_->tier2_sfx.dump_valve.empty();
+    const bool use_real_pops = sfx_attached_ && active_profile_ &&
+                               !active_profile_->tier2_sfx.rev_limiter_pop.empty();
     m_ctrl.has_turbo = active_profile_ && active_profile_->has_turbo;
     m_ctrl.has_overrun_pops = active_profile_ && active_profile_->has_overrun_pops;
+    m_ctrl.suppress_procedural_bov = use_real_bov;
+    m_ctrl.suppress_procedural_pops = use_real_pops;
 
     // 2. Match incoming top-8 AI vehicles to persistent AI voice slots (zero allocations!).
     const bool ai_on = global_active && AiTrafficEnabled();
@@ -443,10 +472,24 @@ class GranularEngineSource final : public recomp::audio::Source {
         rev_send[i] = 0.0f;
       }
 
-      // Render Player Vehicle with per-sample smoothed 5.1 panning (zero camera-turn zipper noise!).
+      // Render Player Vehicle with Dat10Synth submix VM + real GTA V BOV/pop waves + smoothed 5.1 pan!
       if (player_voice_.IsReady()) {
         player_voice_.Render(g_ctrl, static_cast<uint32_t>(rate_), p_eng, p_exh, size_t(chunk));
+        if (Dat10SubmixEnabled() && player_playable) {
+          Dat10RuntimeVars d10v;
+          d10v.rpm = player_rpm;
+          d10v.throttle = player_thr;
+          d10v.proximity = std::clamp(1.0f - player_spat.distance / 20.0f, 0.0f, 1.0f);
+          if (engine_dat10_.IsBound()) engine_dat10_.ProcessBlock(p_eng, size_t(chunk), float(rate_), d10v);
+          if (exhaust_dat10_.IsBound()) exhaust_dat10_.ProcessBlock(p_exh, size_t(chunk), float(rate_), d10v);
+        }
         player_mech_.RenderAdd(m_ctrl, static_cast<uint32_t>(rate_), p_eng, p_exh, size_t(chunk));
+        if (use_real_bov && player_mech_.ConsumeBovTriggered()) {
+          sfx_.TriggerDumpValve(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
+        }
+        if (use_real_pops && player_mech_.ConsumePopTriggered()) {
+          sfx_.TriggerExhaustPop(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
+        }
         const float p_alpha = player_smoother_.SetTarget(
             player_spat, eng_cam_gain, exh_cam_gain, float(rate_), 0.014f);
         for (int i = 0; i < chunk; ++i) {
@@ -484,14 +527,25 @@ class GranularEngineSource final : public recomp::audio::Source {
         }
       }
 
-      // Render Tier 2 non-engine vehicle SFX (doors, suspension, jump land, handbrake, clicks, wet spray).
-      if (sfx_attached_ && Tier2SfxEnabled() && global_active && snap.player.valid) {
+      // Render Tier 2 non-engine vehicle SFX (real GTA V doors via Phase B intercept,
+      // suspension, jump land, handbrake, indicator clicks, wet spray, brake squeal).
+      if (sfx_attached_ && Tier2SfxEnabled() && global_active) {
+        int16_t d_bank = -1;
+        uint8_t d_kind = 0;
+        while (PopDoorEvent(d_bank, d_kind)) {
+          const auto* d_prof = g_mgr.map.GetProfile(d_bank);
+          if (d_prof) {
+            sfx_.TriggerDoorEvent(&d_prof->tier2_sfx, d_kind,
+                                  snap.world.sfx_gain * kMasterCalibrationGain,
+                                  static_cast<uint32_t>(rate_));
+          }
+        }
         std::fill_n(sfx_l, chunk, 0.0f);
         std::fill_n(sfx_r, chunk, 0.0f);
         const auto* sfx_refs = active_profile_ ? &active_profile_->tier2_sfx : nullptr;
         sfx_.RenderAdd(snap.player, snap.world, sfx_refs,
                        snap.world.sfx_gain * kMasterCalibrationGain,
-                       static_cast<uint32_t>(rate_), sfx_l, sfx_r, size_t(chunk));
+                       static_cast<uint32_t>(rate_), sfx_l, sfx_r, size_t(chunk), false);
         for (int i = 0; i < chunk; ++i) {
           bed_chunk[i][recomp::audio::kFL] += sfx_l[i] * 0.85f;
           bed_chunk[i][recomp::audio::kFR] += sfx_r[i] * 0.85f;
@@ -557,6 +611,8 @@ class GranularEngineSource final : public recomp::audio::Source {
 
   GranularEngineVoice player_voice_;
   MechLayers player_mech_;
+  Dat10SynthVm engine_dat10_;
+  Dat10SynthVm exhaust_dat10_;
   SpatialSmoother player_smoother_;
   int16_t active_bank_id_ = -1;
   const VehicleAudioProfile* active_profile_ = nullptr;
@@ -696,6 +752,27 @@ bool IsNpcBankReady(int16_t bank_id) {
 
 bool IsResidentBankReady() {
   return g_mgr.resident_ready.load(std::memory_order_acquire);
+}
+
+void PushDoorEvent(int16_t bank_id, uint8_t kind) {
+  if (bank_id < 0) return;
+  const uint32_t w = g_mgr.door_write.load(std::memory_order_relaxed);
+  const uint32_t r = g_mgr.door_read.load(std::memory_order_acquire);
+  if ((w - r) >= 16u) return;  // ring full
+  const uint32_t packed = (uint32_t(uint16_t(bank_id)) << 8) | uint32_t(kind);
+  g_mgr.door_ring[w & BankManager::kDoorRingMask].store(packed, std::memory_order_relaxed);
+  g_mgr.door_write.store(w + 1u, std::memory_order_release);
+}
+
+bool PopDoorEvent(int16_t& bank_id, uint8_t& kind) {
+  const uint32_t r = g_mgr.door_read.load(std::memory_order_relaxed);
+  const uint32_t w = g_mgr.door_write.load(std::memory_order_acquire);
+  if (r == w) return false;
+  const uint32_t packed = g_mgr.door_ring[r & BankManager::kDoorRingMask].load(std::memory_order_relaxed);
+  g_mgr.door_read.store(r + 1u, std::memory_order_release);
+  bank_id = static_cast<int16_t>(packed >> 8);
+  kind = static_cast<uint8_t>(packed & 0xFFu);
+  return true;
 }
 
 const VehicleAudioMap& GetVehicleMap() { return g_mgr.map; }

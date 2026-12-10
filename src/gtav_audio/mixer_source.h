@@ -29,6 +29,10 @@ bool IsBankReady(int16_t bank_id);
 bool IsNpcBankReady(int16_t bank_id);
 bool IsResidentBankReady();
 
+// Lock-free door sound event queue (guest thread -> RT audio mixer thread).
+void PushDoorEvent(int16_t bank_id, uint8_t kind);
+bool PopDoorEvent(int16_t& bank_id, uint8_t& kind);
+
 // Direct access to loaded vehicle map (immutable after Init).
 const ::gtav_audio::VehicleAudioMap& GetVehicleMap();
 

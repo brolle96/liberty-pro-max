@@ -353,6 +353,10 @@ void VehicleAudioMap::ApplyRelMetadata() {
     p.interior_openness = resolved.interior_openness;
     p.max_rolloff_player = resolved.max_rolloff_player;
     p.max_rolloff_npc = resolved.max_rolloff_npc;
+    p.engine_synth_def = resolved.engine_synth_def;
+    p.engine_synth_preset = resolved.engine_synth_preset;
+    p.exhaust_synth_def = resolved.exhaust_synth_def;
+    p.exhaust_synth_preset = resolved.exhaust_synth_preset;
     p.tier2_sfx = std::move(resolved.tier2_sfx);
     ++rel_bound_count_;
   }

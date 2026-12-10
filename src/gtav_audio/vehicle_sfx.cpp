@@ -37,6 +37,8 @@ void VehicleSfxEngine::Reset() {
   airborne_sec_ = 0.0f;
   susp_cooldown_ = 0.0f;
   handbrake_cooldown_ = 0.0f;
+  door_event_open_cd_ = 0.0f;
+  door_event_close_cd_ = 0.0f;
   door_cooldown_.fill(0.0f);
   spray_lp1_ = 0.0f;
   spray_lp2_ = 0.0f;
@@ -89,6 +91,31 @@ void VehicleSfxEngine::TriggerFromList(const std::vector<uint32_t>& ids, float g
   ++trigger_count_;
 }
 
+void VehicleSfxEngine::TriggerDumpValve(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate) {
+  if (!refs || refs->dump_valve.empty()) return;
+  TriggerFromList(refs->dump_valve, 0.28f * gain, 0.0f, 0.05f, out_rate);
+}
+
+void VehicleSfxEngine::TriggerExhaustPop(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate) {
+  if (!refs || refs->rev_limiter_pop.empty()) return;
+  TriggerFromList(refs->rev_limiter_pop, 0.36f * gain, 0.0f, 0.08f, out_rate);
+}
+
+void VehicleSfxEngine::TriggerDoorEvent(const Tier2SfxBankRefs* refs, uint8_t kind,
+                                        float gain, uint32_t out_rate) {
+  if (!refs || gain <= 1e-4f) return;
+  if (kind == 0) {  // open
+    if (door_event_open_cd_ > 0.0f) return;
+    door_event_open_cd_ = 0.26f;
+    TriggerFromList(refs->door_open, 0.34f * gain, -0.25f, 0.04f, out_rate);
+  } else {  // close (1) or slam (2) — shared 260 ms cooldown ensures single crisp slam!
+    if (door_event_close_cd_ > 0.0f) return;
+    door_event_close_cd_ = 0.26f;
+    const float vol = (kind == 2) ? 0.44f : 0.36f;
+    TriggerFromList(refs->door_close, vol * gain, -0.25f, 0.05f, out_rate);
+  }
+}
+
 void VehicleSfxEngine::RenderAdd(const VehicleTelemetry& player,
                                  const WorldAudioState& world,
                                  const Tier2SfxBankRefs* refs,
@@ -106,6 +133,8 @@ void VehicleSfxEngine::RenderAdd(const VehicleTelemetry& player,
 
   susp_cooldown_ = std::max(0.0f, susp_cooldown_ - block_dt);
   handbrake_cooldown_ = std::max(0.0f, handbrake_cooldown_ - block_dt);
+  door_event_open_cd_ = std::max(0.0f, door_event_open_cd_ - block_dt);
+  door_event_close_cd_ = std::max(0.0f, door_event_close_cd_ - block_dt);
   for (float& cd : door_cooldown_) cd = std::max(0.0f, cd - block_dt);
 
   // Edge detection for player vehicle mechanical SFX.

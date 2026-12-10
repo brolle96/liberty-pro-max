@@ -629,6 +629,11 @@ bool Tier2SfxEnabled() {
   return on;
 }
 
+bool Dat10SubmixEnabled() {
+  static const bool on = OptionOn("GTAIV_GTAV_AUDIO_DAT10", true);
+  return on;
+}
+
 void Init() {
   if (g_state.initialized) return;
   g_state.initialized = true;
@@ -733,9 +738,63 @@ void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity) {
   }
 }
 
+bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind) {
+  if (!Enabled() || !Tier2SfxEnabled() || !audio_entity || !IsResidentBankReady()) return false;
+  const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
+  if (!veh) return false;
+  const uint32_t veh_type = Rd32(veh + kVehType);
+  if (!IsSupportedGroundVehicle(veh_type)) return false;
+
+  // Intercept player's car OR the car Niko is right next to while entering/exiting (< 5.5 m)!
+  const uint32_t ped = PlayerPed();
+  const uint32_t player_veh = PlayerVehicle(ped);
+  bool near_player = (veh == player_veh) || (ped != 0u && Rd32(veh + kVehDriver) == ped);
+  if (!near_player && ped != 0u) {
+    const uint32_t pmat = Rd32(ped + kVehMatrix);
+    const uint32_t vmat = Rd32(veh + kVehMatrix);
+    if (pmat && vmat) {
+      const float dx = RdF32(vmat + 0x30u) - RdF32(pmat + 0x30u);
+      const float dy = RdF32(vmat + 0x34u) - RdF32(pmat + 0x34u);
+      const float dz = RdF32(vmat + 0x38u) - RdF32(pmat + 0x38u);
+      near_player = (dx * dx + dy * dy + dz * dz) < (5.5f * 5.5f);
+    }
+  }
+  if (!near_player) return false;
+
+  ScopedProducerTryLock guard(g_state.producer_lock);
+  if (!guard.locked) return false;
+  const int16_t model_idx = int16_t(Rd16(veh + kVehModelIndex));
+  const ModelCacheEntry& info = ResolveModelInfo(model_idx, veh_type);
+  if (info.bank_id < 0) return false;
+  const auto* prof = GetVehicleMap().GetProfile(info.bank_id);
+  if (!prof) return false;
+  if (kind == 0 && prof->tier2_sfx.door_open.empty()) return false;
+  if (kind != 0 && prof->tier2_sfx.door_close.empty()) return false;
+
+  PushDoorEvent(info.bank_id, kind);
+  return true;
+}
+
+bool ShouldMuteStockTurbo(uint32_t audio_entity) {
+  if (!Enabled() || !audio_entity) return false;
+  const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
+  if (!veh) return false;
+  const uint32_t ped = PlayerPed();
+  const uint32_t player_veh = PlayerVehicle(ped);
+  if (veh != player_veh && !(ped != 0u && Rd32(veh + kVehDriver) == ped)) return false;
+
+  const uint32_t veh_type = Rd32(veh + kVehType);
+  if (!IsSupportedGroundVehicle(veh_type)) return false;
+  ScopedProducerTryLock guard(g_state.producer_lock);
+  if (!guard.locked) return false;
+  const int16_t model_idx = int16_t(Rd16(veh + kVehModelIndex));
+  const ModelCacheEntry& info = ResolveModelInfo(model_idx, veh_type);
+  return info.bank_id >= 0 && IsBankReady(info.bank_id);
+}
+
 bool ShouldMuteStockDoors(uint32_t) {
-  // Stock doors stay owned by GTA IV until 008302A0/008303A0/00830560 are replaced
-  // in the Phase B manifest pass (avoids double door slams from ped entry/exit tasks).
+  // 0x008340E0 stays active for door physics timestamps; TryInterceptDoorSound handles
+  // 0x008302A0/0x008303A0/0x00830560 cleanly across all callers!
   return false;
 }
 

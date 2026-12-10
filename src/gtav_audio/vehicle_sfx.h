@@ -38,6 +38,11 @@ class VehicleSfxEngine {
                  size_t frames,
                  bool enable_doors = false);
 
+  // Trigger real GTA V resident/vehicles.awc turbo dump valve, exhaust pop, or door waves!
+  void TriggerDumpValve(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate);
+  void TriggerExhaustPop(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate);
+  void TriggerDoorEvent(const Tier2SfxBankRefs* refs, uint8_t kind, float gain, uint32_t out_rate);
+
   uint32_t ActiveVoiceCount() const;
   uint32_t TriggerCount() const { return trigger_count_; }
 
@@ -70,6 +75,8 @@ class VehicleSfxEngine {
   float airborne_sec_ = 0.0f;
   float susp_cooldown_ = 0.0f;
   float handbrake_cooldown_ = 0.0f;
+  float door_event_open_cd_ = 0.0f;
+  float door_event_close_cd_ = 0.0f;
   std::array<float, 6> door_cooldown_{};
 
   // Continuous wet-road tire spray & subtle brake squeal filter state.

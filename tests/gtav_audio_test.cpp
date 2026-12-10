@@ -8,6 +8,7 @@
 // Apple Silicon RT render timing (< 0.1 ms per 10 ms period).
 
 #include "gtav_audio/awc_loader.h"
+#include "gtav_audio/dat10_vm.h"
 #include "gtav_audio/granular_voice.h"
 #include "gtav_audio/mech_layers.h"
 #include "gtav_audio/rel_loader.h"
@@ -902,6 +903,47 @@ void TestTier2VehicleSfx(const std::filesystem::path& mods_root) {
   EXPECT(energy > 0.2);
 }
 
+void TestDat10SynthVmAllCars(const std::filesystem::path& mods_root) {
+  using namespace gtav_audio;
+  if (!std::filesystem::exists(mods_root / "config/optamp.dat10.rel")) return;
+
+  VehicleAudioMap map;
+  map.Load(mods_root);
+  const RelMetadataStore& rs = map.RelStore();
+
+  Dat10SynthVm vm;
+  float buf[256];
+  size_t tested = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < map.ProfileCount(); ++i) {
+    const auto* prof = map.GetProfile(int16_t(i));
+    if (!prof || !prof->has_rel_tuning) continue;
+    for (auto [sd, sp] : std::array<std::pair<uint32_t, uint32_t>, 2>{
+             {{prof->engine_synth_def, prof->engine_synth_preset},
+              {prof->exhaust_synth_def, prof->exhaust_synth_preset}}}) {
+      if (sd == 0) continue;
+      if (!vm.Bind(rs.FindDat10Synth(sd), rs.FindDat10Preset(sp))) continue;
+      for (int blk = 0; blk < 4; ++blk) {
+        for (int k = 0; k < 256; ++k) {
+          buf[k] = 0.35f * std::sin(float(blk * 256 + k) * 0.04f);
+        }
+        Dat10RuntimeVars rv{0.75f, 0.90f, 0.95f};
+        vm.ProcessBlock(buf, 256, 48000.0f, rv);
+        for (int k = 0; k < 256; ++k) {
+          EXPECT(std::isfinite(buf[k]) && std::fabs(buf[k]) <= 1.25f);
+        }
+      }
+      ++tested;
+    }
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double us_per_block = (tested > 0) ? (total_ms * 1000.0 / double(tested * 4)) : 0.0;
+  std::printf("Dat10SynthVm test: executed %zu real vehicle submix programs (%.2f us / 256-frame block)\n",
+              tested, us_per_block);
+  EXPECT(tested >= 200);
+}
+
 // ---------- Real GTA V bank sweep + benchmark + WAV render ----------
 
 void RunSweepOnBank(const std::filesystem::path& bank_path,
@@ -1083,6 +1125,7 @@ int main(int argc, char** argv) {
     TestRealRelMetadata(mods_root);
     BenchmarkMultiCarSpatial(mods_root);
     TestTier2VehicleSfx(mods_root);
+    TestDat10SynthVmAllCars(mods_root);
     const auto granular_dir = mods_root / "banks/granular";
     if (std::filesystem::exists(granular_dir / "musclecar_1_us_v8.awc")) {
       RunSweepOnBank(granular_dir / "musclecar_1_us_v8.awc", "");

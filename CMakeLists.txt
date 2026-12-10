@@ -39,6 +39,7 @@ if(TARGET gtaiv_lifted)
     src/bench.cpp src/fixes.cpp src/jobs.cpp src/options.cpp src/perf.cpp src/episodes.cpp src/mods.cpp src/threads.cpp src/native.cpp
     src/native_ex0.cpp src/native_ex1.cpp src/native_ex2.cpp src/native_ex3.cpp src/native_ex4.cpp
     src/native_ex5.cpp src/native_ex6.cpp src/native_ex7.cpp src/native_ex8.cpp src/native_ex9.cpp
+    src/native_audio.cpp
     src/pad_icons.cpp
     src/saves.cpp
     src/pad_feedback.cpp
@@ -47,6 +48,7 @@ if(TARGET gtaiv_lifted)
     src/gtav_audio/rpf7_reader.cpp
     src/gtav_audio/awc_loader.cpp
     src/gtav_audio/rel_loader.cpp
+    src/gtav_audio/dat10_vm.cpp
     src/gtav_audio/granular_voice.cpp
     src/gtav_audio/vehicle_map.cpp
     src/gtav_audio/mech_layers.cpp
@@ -205,6 +207,7 @@ if(GTAIV_TESTS AND NOT RECOMP_IOS)
                  src/gtav_audio/rpf7_reader.cpp
                  src/gtav_audio/awc_loader.cpp
                  src/gtav_audio/rel_loader.cpp
+                 src/gtav_audio/dat10_vm.cpp
                  src/gtav_audio/granular_voice.cpp
                  src/gtav_audio/vehicle_map.cpp
                  src/gtav_audio/mech_layers.cpp

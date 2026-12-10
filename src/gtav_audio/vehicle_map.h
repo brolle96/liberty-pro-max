@@ -33,6 +33,10 @@ struct VehicleAudioProfile {
   float interior_openness = 0.5f;
   float max_rolloff_player = 1.0f;
   float max_rolloff_npc = 1.0f;
+  uint32_t engine_synth_def = 0;
+  uint32_t engine_synth_preset = 0;
+  uint32_t exhaust_synth_def = 0;
+  uint32_t exhaust_synth_preset = 0;
   Tier2SfxBankRefs tier2_sfx{};
 };
 

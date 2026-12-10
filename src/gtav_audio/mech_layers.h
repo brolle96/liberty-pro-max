@@ -22,6 +22,8 @@ struct MechLayerInput {
   bool rev_limiter_active = false;
   bool has_turbo = false;
   bool has_overrun_pops = false;
+  bool suppress_procedural_bov = false;   // true when real GTA V dump_valve waves play
+  bool suppress_procedural_pops = false;  // true when real GTA V rev_limiter_pop waves play
 };
 
 class MechLayers {
@@ -35,6 +37,16 @@ class MechLayers {
   float CurrentBoost() const { return boost_; }
   uint32_t PopTriggerCount() const { return pop_triggers_; }
   uint32_t BovTriggerCount() const { return bov_triggers_; }
+  bool ConsumeBovTriggered() {
+    const bool v = bov_fired_this_block_;
+    bov_fired_this_block_ = false;
+    return v;
+  }
+  bool ConsumePopTriggered() {
+    const bool v = pop_fired_this_block_;
+    pop_fired_this_block_ = false;
+    return v;
+  }
 
  private:
   struct Biquad {
@@ -89,6 +101,8 @@ class MechLayers {
   uint32_t rng_ = 0x9E3779B9u;
   uint32_t pop_triggers_ = 0;
   uint32_t bov_triggers_ = 0;
+  bool bov_fired_this_block_ = false;
+  bool pop_fired_this_block_ = false;
 };
 
 }  // namespace gtav_audio

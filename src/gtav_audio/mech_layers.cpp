@@ -129,7 +129,12 @@ void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
 
     const bool sharp_lift = (d_thr < -0.32f && thr < 0.20f);
     if (prev_boost > 0.42f && (sharp_lift || upshifted) && (!bov_active_ || bov_elapsed_ > 0.12f)) {
-      TriggerBov(prev_boost, sr);
+      bov_fired_this_block_ = true;
+      if (!in.suppress_procedural_bov) {
+        TriggerBov(prev_boost, sr);
+      } else {
+        ++bov_triggers_;
+      }
       boost_ *= 0.45f;
     }
   } else {
@@ -140,22 +145,30 @@ void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
   pop_cooldown_ = std::max(0.0f, pop_cooldown_ - block_dt);
   if (in.engine_on && gain > 1e-3f) {
     const bool damaged_misfire = (in.engine_health < 350.0f && rpm > 0.25f);
+    auto fire_pop = [&](float strength) {
+      pop_fired_this_block_ = true;
+      if (!in.suppress_procedural_pops) {
+        TriggerPop(strength, rpm, sr);
+      } else {
+        ++pop_triggers_;
+      }
+    };
     if (in.has_overrun_pops || damaged_misfire) {
       if (upshifted && rpm > 0.65f && pop_cooldown_ <= 0.0f) {
-        TriggerPop(0.75f, rpm, sr);
+        fire_pop(0.75f);
         pop_cooldown_ = 0.20f;
       } else if (downshifted && rpm > 0.45f && pop_cooldown_ <= 0.0f) {
-        TriggerPop(0.85f, rpm, sr);
+        fire_pop(0.85f);
         pop_cooldown_ = 0.10f;
       } else if (in.rev_limiter_active && pop_cooldown_ <= 0.0f) {
-        TriggerPop(0.80f, 1.0f, sr);
+        fire_pop(0.80f);
         pop_cooldown_ = 0.11f + 0.08f * RandFloat();
       } else if (rpm > 0.42f && thr < 0.08f && pop_cooldown_ <= 0.0f) {
         const float intensity = Smoothstep(0.40f, 0.85f, rpm);
-        TriggerPop(0.50f + 0.40f * intensity, rpm, sr);
+        fire_pop(0.50f + 0.40f * intensity);
         pop_cooldown_ = 0.085f + (0.19f - 0.08f * intensity) * RandFloat();
       } else if (damaged_misfire && pop_cooldown_ <= 0.0f) {
-        TriggerPop(0.70f, rpm, sr);
+        fire_pop(0.70f);
         pop_cooldown_ = 0.25f + 0.45f * RandFloat();
       }
     }
