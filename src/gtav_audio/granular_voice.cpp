@@ -382,7 +382,7 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
   const float load_tau = (load_target > smoothed_load_) ? 0.040f : 0.120f;
   const float load_alpha = 1.0f - std::exp(-inv_rate / load_tau);
   const float gain_alpha = 1.0f - std::exp(-inv_rate / 0.025f);
-  const float rev_cut_alpha = 1.0f - std::exp(-inv_rate / 0.004f);
+  const float rev_cut_alpha = 1.0f - std::exp(-inv_rate / 0.008f);
   const float proximity = std::clamp(ctrl.proximity, 0.0f, 1.0f);
 
   const bool has_decel_eng = (active_channel_mask_ & (1u << kChEngineDecel)) != 0;
@@ -447,12 +447,13 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
       wobble_elapsed_ += inv_rate;
     }
 
-    // Smooth fuel-cut envelope (4 ms attack/release, deeper cut matching real rev-limiter chop).
+    // Smooth rev-limiter bounce (8 ms attack/release, exact Dat151 RevLimiterVolumeCut ~0.20 = -2 dB
+    // + ~5.5% RPM bounce + load dip into high-RPM decel so it roars "bap-bap-bap" without cutting out!).
     const float rev_cut_target = (ctrl.rev_limiter_active && rev_limit_cutting_) ? 1.0f : 0.0f;
     rev_cut_env_ += (rev_cut_target - rev_cut_env_) * rev_cut_alpha;
 
-    const float rev_pitch_mult = 1.0f - rev_cut_env_ * tuning_.rev_limiter_pitch_drop;
-    const float eff_rev_cut = std::clamp(tuning_.rev_limiter_volume_cut * 2.4f, 0.25f, 0.72f);
+    const float rev_pitch_mult = 1.0f - rev_cut_env_ * std::max(0.055f, tuning_.rev_limiter_pitch_drop);
+    const float eff_rev_cut = std::clamp(tuning_.rev_limiter_volume_cut, 0.12f, 0.25f);
     const float rev_vol_mult = 1.0f - rev_cut_env_ * eff_rev_cut;
 
     // Smooth Idle-to-Accel blend & pitch lock: match Clock 0 smoothly out of Clock 1 across
@@ -506,7 +507,7 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
     }
 
     // Equal-power Accel/Decel + decel pitch-stretch guard (prevents 0.53x-1.57x octave artifacts!).
-    const float eff_load = std::clamp(smoothed_load_ * (1.0f - 0.85f * rev_cut_env_), 0.0f, 1.0f);
+    const float eff_load = std::clamp(smoothed_load_ * (1.0f - 0.70f * rev_cut_env_), 0.0f, 1.0f);
     const float dec_eng_v = has_decel_eng ? decel_validity(clock0_hz, dec_eng_lo, dec_eng_hi) : 0.0f;
     const float dec_exh_v = has_decel_exh ? decel_validity(clock0_hz, dec_exh_lo, dec_exh_hi) : 0.0f;
 
