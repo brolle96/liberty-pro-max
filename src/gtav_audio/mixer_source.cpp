@@ -495,6 +495,18 @@ class GranularEngineSource final : public recomp::audio::Source {
       // Render Player Vehicle with Dat10Synth submix VM + real GTA V BOV/pop waves + smoothed 5.1 pan!
       if (player_voice_.IsReady()) {
         player_voice_.Render(g_ctrl, static_cast<uint32_t>(rate_), p_eng, p_exh, size_t(chunk));
+        player_mech_.RenderAdd(m_ctrl, static_cast<uint32_t>(rate_), p_eng, p_exh, size_t(chunk));
+        if (use_real_bov && player_mech_.ConsumeBovTriggered()) {
+          sfx_.TriggerDumpValve(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
+        }
+        if (use_real_pops && player_mech_.ConsumePopTriggered()) {
+          sfx_.TriggerExhaustPop(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
+        }
+        // Mix real GTA V exhaust pops directly into the tailpipe bus BEFORE Dat10Synth exhaust EQ
+        // & 3D rear-cone spatializer + FDN tunnel reverb (1:1 with GTA V's exhaust submix!).
+        if (sfx_attached_) {
+          sfx_.RenderExhaustPopsAdd(p_exh, size_t(chunk));
+        }
         if (Dat10SubmixEnabled() && player_playable) {
           Dat10RuntimeVars d10v;
           d10v.rpm = player_rpm;
@@ -503,19 +515,18 @@ class GranularEngineSource final : public recomp::audio::Source {
           if (engine_dat10_.IsBound()) engine_dat10_.ProcessBlock(p_eng, size_t(chunk), float(rate_), d10v);
           if (exhaust_dat10_.IsBound()) exhaust_dat10_.ProcessBlock(p_exh, size_t(chunk), float(rate_), d10v);
         }
-        player_mech_.RenderAdd(m_ctrl, static_cast<uint32_t>(rate_), p_eng, p_exh, size_t(chunk));
-        if (use_real_bov && player_mech_.ConsumeBovTriggered()) {
-          sfx_.TriggerDumpValve(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
-        }
-        if (use_real_pops && player_mech_.ConsumePopTriggered()) {
-          sfx_.TriggerExhaustPop(&active_profile_->tier2_sfx, player_master, static_cast<uint32_t>(rate_));
+        // Mix real GTA V multitrack turbo BOV directly into the 3D engine/hood emitter bus!
+        if (sfx_attached_) {
+          sfx_.RenderDumpValveAdd(p_eng, size_t(chunk));
         }
         const float p_alpha = player_smoother_.SetTarget(
             player_spat, eng_cam_gain, exh_cam_gain, float(rate_), 0.014f);
         for (int i = 0; i < chunk; ++i) {
           player_smoother_.StepAndAdd(p_alpha, p_eng[i], p_exh[i], bed_chunk[i]);
-          rev_send[i] += p_exh[i] * exh_cam_gain * player_spat.exhaust_gain * 0.85f +
-                         p_eng[i] * eng_cam_gain * player_spat.engine_gain * 0.30f;
+          rev_send[i] += player_spat.audible
+                             ? (p_exh[i] * exh_cam_gain * player_spat.exhaust_gain * 0.85f +
+                                p_eng[i] * eng_cam_gain * player_spat.engine_gain * 0.30f)
+                             : 0.0f;
         }
       }
 

@@ -96,6 +96,9 @@ class MechLayers {
 
   // Exhaust overrun pop scheduler + active pop voices.
   float pop_cooldown_ = 0.0f;
+  float overrun_window_ = 0.0f;
+  int overrun_pops_left_ = 0;
+  float peak_load_before_lift_ = 0.0f;
   std::array<PopGrain, 4> pops_{};
 
   uint32_t rng_ = 0x9E3779B9u;

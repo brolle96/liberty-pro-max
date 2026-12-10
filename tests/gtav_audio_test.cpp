@@ -901,6 +901,32 @@ void TestTier2VehicleSfx(const std::filesystem::path& mods_root) {
               bank->streams.size(), sfx.TriggerCount(), sfx.ActiveVoiceCount(), energy);
   EXPECT(sfx.TriggerCount() >= 5u);
   EXPECT(energy > 0.2);
+
+  // Verify 1:1 GTA V Dat54 exhaust pop pitch (+400 +/- 200c, all 10 waves) & multitrack BOV (2 layers)!
+  const auto* feltzer = map.GetProfile(map.Resolve("FELTZER", 0));
+  EXPECT(feltzer != nullptr);
+  EXPECT(feltzer->tier2_sfx.rev_limiter_pop.size() == 10u);
+  EXPECT(feltzer->tier2_sfx.pop_pitch_cents == 400);
+  EXPECT(feltzer->tier2_sfx.pop_pitch_var_cents == 200);
+  EXPECT(feltzer->tier2_sfx.dump_valve_tracks.size() == 2u);
+  sfx.TriggerExhaustPop(&feltzer->tier2_sfx, 1.0f, 48000);
+  sfx.TriggerDumpValve(&feltzer->tier2_sfx, 1.0f, 48000);
+  float exh[kBlock]{};
+  float eng[kBlock]{};
+  double pop_e = 0.0, bov_e = 0.0;
+  for (int i = 0; i < 6; ++i) {
+    std::fill_n(exh, kBlock, 0.0f);
+    std::fill_n(eng, kBlock, 0.0f);
+    sfx.RenderExhaustPopsAdd(exh, kBlock);
+    sfx.RenderDumpValveAdd(eng, kBlock);
+    for (size_t s = 0; s < kBlock; ++s) {
+      EXPECT(std::isfinite(exh[s]) && std::isfinite(eng[s]));
+      pop_e += double(exh[s]) * double(exh[s]);
+      bov_e += double(eng[s]) * double(eng[s]);
+    }
+  }
+  EXPECT(pop_e > 0.05);
+  EXPECT(bov_e > 0.05);
 }
 
 void TestDat10SynthVmAllCars(const std::filesystem::path& mods_root) {

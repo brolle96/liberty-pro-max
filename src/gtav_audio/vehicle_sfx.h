@@ -39,8 +39,12 @@ class VehicleSfxEngine {
                  bool enable_doors = false);
 
   // Trigger real GTA V resident/vehicles.awc turbo dump valve, exhaust pop, or door waves!
+  // Exhaust pops & dump valve render into dedicated mono 3D emitter buses (tailpipe & engine/hood)
+  // so they pass through Dat10Synth exhaust EQ, 3D cone/VBAP spatialization, cabin LPF & FDN reverb.
   void TriggerDumpValve(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate);
   void TriggerExhaustPop(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate);
+  void RenderExhaustPopsAdd(float* exh_inout, size_t frames);
+  void RenderDumpValveAdd(float* eng_inout, size_t frames);
   void TriggerDoorEvent(const Tier2SfxBankRefs* refs, uint8_t kind, float gain, uint32_t out_rate);
 
   uint32_t ActiveVoiceCount() const;
@@ -48,6 +52,7 @@ class VehicleSfxEngine {
 
  private:
   static constexpr size_t kMaxVoices = 12;
+  static constexpr size_t kMaxEmitterVoices = 4;
 
   struct OneShotVoice {
     const AwcStreamData* stream = nullptr;
@@ -58,12 +63,25 @@ class VehicleSfxEngine {
     bool active = false;
   };
 
+  struct MonoEmitterVoice {
+    const AwcStreamData* stream = nullptr;
+    double read_pos = 0.0;
+    double step = 1.0;
+    float gain = 0.0f;
+    bool active = false;
+  };
+
   void TriggerFromList(const std::vector<uint32_t>& ids, float gain, float pan,
                        float pitch_jitter, uint32_t out_rate);
+  void SpawnMonoVoice(std::array<MonoEmitterVoice, kMaxEmitterVoices>& pool,
+                      uint32_t stream_id, float gain, int16_t pitch_cents,
+                      uint16_t pitch_var_cents, uint32_t out_rate);
   float RandFloat();
 
   std::shared_ptr<const AwcBank> bank_;
   std::array<OneShotVoice, kMaxVoices> voices_{};
+  std::array<MonoEmitterVoice, kMaxEmitterVoices> exh_voices_{};
+  std::array<MonoEmitterVoice, kMaxEmitterVoices> eng_voices_{};
 
   // Edge-detection state for the current player vehicle.
   uint32_t tracked_handle_ = ~0u;

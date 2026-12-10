@@ -28,6 +28,8 @@ void VehicleSfxEngine::AttachResidentBank(std::shared_ptr<const AwcBank> bank) {
 
 void VehicleSfxEngine::Reset() {
   for (auto& v : voices_) v = OneShotVoice{};
+  for (auto& v : exh_voices_) v = MonoEmitterVoice{};
+  for (auto& v : eng_voices_) v = MonoEmitterVoice{};
   tracked_handle_ = ~0u;
   prev_door_mask_ = 0;
   prev_wheels_on_ground_ = 4;
@@ -53,6 +55,12 @@ float VehicleSfxEngine::RandFloat() {
 uint32_t VehicleSfxEngine::ActiveVoiceCount() const {
   uint32_t n = 0;
   for (const auto& v : voices_) {
+    if (v.active) ++n;
+  }
+  for (const auto& v : exh_voices_) {
+    if (v.active) ++n;
+  }
+  for (const auto& v : eng_voices_) {
     if (v.active) ++n;
   }
   return n;
@@ -91,14 +99,93 @@ void VehicleSfxEngine::TriggerFromList(const std::vector<uint32_t>& ids, float g
   ++trigger_count_;
 }
 
+void VehicleSfxEngine::SpawnMonoVoice(std::array<MonoEmitterVoice, kMaxEmitterVoices>& pool,
+                                      uint32_t stream_id, float gain, int16_t pitch_cents,
+                                      uint16_t pitch_var_cents, uint32_t out_rate) {
+  if (!bank_ || stream_id == 0 || gain <= 1e-4f || out_rate == 0) return;
+  const AwcStreamData* st = bank_->FindStream(stream_id);
+  if (!st || st->pcm.empty() || st->sample_rate == 0) return;
+
+  MonoEmitterVoice* slot = &pool[0];
+  for (auto& v : pool) {
+    if (!v.active) {
+      slot = &v;
+      break;
+    }
+    if (v.read_pos > slot->read_pos) slot = &v;
+  }
+
+  const float cents = float(pitch_cents) + (RandFloat() * 2.0f - 1.0f) * float(pitch_var_cents);
+  const float pitch_ratio = std::pow(2.0f, std::clamp(cents, -2400.0f, 2400.0f) / 1200.0f);
+  slot->stream = st;
+  slot->read_pos = 0.0;
+  slot->step = (double(st->sample_rate) / double(out_rate)) * double(pitch_ratio);
+  slot->gain = gain;
+  slot->active = true;
+  ++trigger_count_;
+}
+
 void VehicleSfxEngine::TriggerDumpValve(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate) {
-  if (!refs || refs->dump_valve.empty()) return;
-  TriggerFromList(refs->dump_valve, 0.28f * gain, 0.0f, 0.05f, out_rate);
+  if (!refs || gain <= 1e-4f) return;
+  // Rockstar's dump_valve (0xB29DAB97) is a 2-track Multitrack: play all tracks layered together
+  // with their exact Dat54 volume & pitch offsets (0 mB / 0 c + -400 mB / -600 c)!
+  if (!refs->dump_valve_tracks.empty()) {
+    for (const auto& tr : refs->dump_valve_tracks) {
+      SpawnMonoVoice(eng_voices_, tr.stream_id29, 0.34f * gain * tr.gain,
+                     tr.pitch_cents, tr.pitch_var_cents > 0 ? tr.pitch_var_cents : 60, out_rate);
+    }
+    return;
+  }
+  if (!refs->dump_valve.empty()) {
+    const uint32_t idx = static_cast<uint32_t>(RandFloat() * float(refs->dump_valve.size())) %
+                         static_cast<uint32_t>(refs->dump_valve.size());
+    SpawnMonoVoice(eng_voices_, refs->dump_valve[idx], 0.34f * gain,
+                   refs->dump_pitch_cents, refs->dump_pitch_var_cents, out_rate);
+  }
 }
 
 void VehicleSfxEngine::TriggerExhaustPop(const Tier2SfxBankRefs* refs, float gain, uint32_t out_rate) {
-  if (!refs || refs->rev_limiter_pop.empty()) return;
-  TriggerFromList(refs->rev_limiter_pop, 0.36f * gain, 0.0f, 0.08f, out_rate);
+  if (!refs || refs->rev_limiter_pop.empty() || gain <= 1e-4f) return;
+  const uint32_t idx = static_cast<uint32_t>(RandFloat() * float(refs->rev_limiter_pop.size())) %
+                       static_cast<uint32_t>(refs->rev_limiter_pop.size());
+  // Apply exact Rockstar Dat54 Pitch (+400 cents) & PitchVar (+-200 cents) so the tailpipe
+  // pops snap cleanly like GTA V instead of playing 4 semitones low!
+  SpawnMonoVoice(exh_voices_, refs->rev_limiter_pop[idx], 0.42f * gain,
+                 refs->pop_pitch_cents, refs->pop_pitch_var_cents, out_rate);
+}
+
+void VehicleSfxEngine::RenderExhaustPopsAdd(float* exh_inout, size_t frames) {
+  if (!exh_inout || frames == 0) return;
+  for (auto& v : exh_voices_) {
+    if (!v.active || !v.stream) continue;
+    const float* pcm = v.stream->pcm.data();
+    const size_t len = v.stream->pcm.size();
+    for (size_t i = 0; i < frames; ++i) {
+      if (v.read_pos >= double(len - 1)) {
+        v.active = false;
+        break;
+      }
+      exh_inout[i] += SampleLinear(pcm, len, v.read_pos) * v.gain;
+      v.read_pos += v.step;
+    }
+  }
+}
+
+void VehicleSfxEngine::RenderDumpValveAdd(float* eng_inout, size_t frames) {
+  if (!eng_inout || frames == 0) return;
+  for (auto& v : eng_voices_) {
+    if (!v.active || !v.stream) continue;
+    const float* pcm = v.stream->pcm.data();
+    const size_t len = v.stream->pcm.size();
+    for (size_t i = 0; i < frames; ++i) {
+      if (v.read_pos >= double(len - 1)) {
+        v.active = false;
+        break;
+      }
+      eng_inout[i] += SampleLinear(pcm, len, v.read_pos) * v.gain;
+      v.read_pos += v.step;
+    }
+  }
 }
 
 void VehicleSfxEngine::TriggerDoorEvent(const Tier2SfxBankRefs* refs, uint8_t kind,

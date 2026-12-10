@@ -57,6 +57,8 @@ std::string ToLowerSlash(std::string_view sv) {
 struct ParsedSoundHeader {
   size_t body_offset = 0;
   int16_t volume_mb = 0;
+  int16_t pitch_cents = 0;
+  uint16_t pitch_var_cents = 0;
   uint32_t category_hash = 0;
   uint32_t volume_curve_hash = 0;
 };
@@ -75,6 +77,8 @@ ParsedSoundHeader ParseRelSoundHeader(const uint8_t* rec, size_t len) {
     const size_t sz = kBitSizes[b];
     if (p + sz > len) return ParsedSoundHeader{};
     if (b == 2) h.volume_mb = RdS16(rec + p);
+    else if (b == 4) h.pitch_cents = RdS16(rec + p);
+    else if (b == 5) h.pitch_var_cents = Rd16(rec + p);
     else if (b == 15) h.category_hash = Rd32(rec + p);
     else if (b == 20) h.volume_curve_hash = Rd32(rec + p);
     p += sz;
@@ -269,12 +273,21 @@ void RelMetadataStore::ParseDat151Record(uint32_t name_hash, const uint8_t* rec,
     g.rev_limiter_apply_type = RdS32(rec + 0xEC);
     g.rev_limiter_volume_cut = RdF32(rec + 0xF0);
     granular_engines_[name_hash] = g;
-  } else if (tid == 4 && len >= 140) {  // Dat151VehicleEngineAudioSettings (partial key fields)
+  } else if (tid == 4 && len >= 140) {  // Dat151VehicleEngineAudioSettings (verified against RelFile.cs)
     Dat151VehicleEngineAudioSettings e;
     e.name_hash = name_hash;
-    e.flags = Rd32(rec + 4);
-    // Keep lightweight metadata (exact offsets for TurboWhine/DumpValve/ExhaustPops vary across DLC versions;
-    // store hash presence so cars with VehicleEngine settings can be queried).
+    e.flags = Rd32(rec + 0x04);
+    e.turbo_whine_hash = Rd32(rec + 0x4C);
+    e.dump_valve_hash = Rd32(rec + 0x58);
+    e.gear_trans_loop_hash = Rd32(rec + 0x64);
+    e.ignition_hash = Rd32(rec + 0x74);
+    e.exhaust_pops_hash = Rd32(rec + 0x80);
+    if (len >= 0xE8) {
+      const uint32_t upg_pops = Rd32(rec + 0xE4);
+      if (e.exhaust_pops_hash == 0 || e.exhaust_pops_hash == 0xE38FCF16u) {
+        e.exhaust_pops_hash = upg_pops;
+      }
+    }
     vehicle_engines_[name_hash] = e;
   }
 }
@@ -332,13 +345,28 @@ void RelMetadataStore::ParseDat54Record(uint32_t name_hash, const uint8_t* rec, 
     Dat54SimpleSound ss;
     ss.name_hash = name_hash;
     ss.header_volume_mb = hdr.volume_mb;
+    ss.header_pitch_cents = hdr.pitch_cents;
+    ss.header_pitch_var_cents = hdr.pitch_var_cents;
     ss.container_hash = Rd32(rec + p);
     ss.file_hash = Rd32(rec + p + 4);
     simple_sounds_[name_hash] = ss;
+  } else if (tid == 6 && p + 4 <= len) {  // Dat54WrapperSound
+    const uint32_t child = Rd32(rec + p);
+    if (child != 0) {
+      Dat54GraphNode gn;
+      gn.type_id = tid;
+      gn.header_volume_mb = hdr.volume_mb;
+      gn.header_pitch_cents = hdr.pitch_cents;
+      gn.header_pitch_var_cents = hdr.pitch_var_cents;
+      gn.children.push_back(child);
+      graph_nodes_[name_hash] = std::move(gn);
+    }
   } else if (tid == 1 && p + 10 <= len) {  // Dat54LoopingSound
     Dat54GraphNode gn;
     gn.type_id = tid;
     gn.header_volume_mb = hdr.volume_mb;
+    gn.header_pitch_cents = hdr.pitch_cents;
+    gn.header_pitch_var_cents = hdr.pitch_var_cents;
     gn.children.push_back(Rd32(rec + p + 6));
     graph_nodes_[name_hash] = std::move(gn);
   } else if (tid == 13 && p + 1 <= len) {  // Dat54MultitrackSound
@@ -347,6 +375,8 @@ void RelMetadataStore::ParseDat54Record(uint32_t name_hash, const uint8_t* rec, 
       Dat54GraphNode gn;
       gn.type_id = tid;
       gn.header_volume_mb = hdr.volume_mb;
+      gn.header_pitch_cents = hdr.pitch_cents;
+      gn.header_pitch_var_cents = hdr.pitch_var_cents;
       gn.children.reserve(cnt);
       for (uint8_t i = 0; i < cnt; ++i) gn.children.push_back(Rd32(rec + p + 1 + size_t(i) * 4));
       graph_nodes_[name_hash] = std::move(gn);
@@ -360,6 +390,8 @@ void RelMetadataStore::ParseDat54Record(uint32_t name_hash, const uint8_t* rec, 
         Dat54GraphNode gn;
         gn.type_id = tid;
         gn.header_volume_mb = hdr.volume_mb;
+        gn.header_pitch_cents = hdr.pitch_cents;
+        gn.header_pitch_var_cents = hdr.pitch_var_cents;
         gn.children.reserve(vcnt);
         for (uint8_t i = 0; i < vcnt; ++i) {
           gn.children.push_back(Rd32(rec + vp));
@@ -374,6 +406,8 @@ void RelMetadataStore::ParseDat54Record(uint32_t name_hash, const uint8_t* rec, 
       Dat54GraphNode gn;
       gn.type_id = tid;
       gn.header_volume_mb = hdr.volume_mb;
+      gn.header_pitch_cents = hdr.pitch_cents;
+      gn.header_pitch_var_cents = hdr.pitch_var_cents;
       gn.children.reserve(cnt);
       for (uint32_t i = 0; i < cnt; ++i) {
         gn.children.push_back(Rd32(rec + p + 4 + size_t(i) * 8 + 4));
@@ -621,22 +655,30 @@ bool RelMetadataStore::ResolveContainerRelPath(uint32_t container_hash,
 }
 
 void RelMetadataStore::ResolveSoundWaves(uint32_t sound_hash, std::vector<ResolvedWaveRef>& out,
-                                         size_t max_waves, int depth) const {
+                                         size_t max_waves, int depth,
+                                         int32_t accum_vol_mb, int32_t accum_pitch_c,
+                                         uint16_t accum_pitch_var) const {
   if (depth > 6 || sound_hash == 0 || out.size() >= max_waves) return;
   if (const Dat54SimpleSound* ss = FindSimpleSound(sound_hash)) {
     ResolvedWaveRef ref;
     if (ResolveContainerRelPath(ss->container_hash, ref.awc_rel_path)) {
       ref.stream_id29 = ss->file_hash & 0x1FFFFFFFu;
-      ref.gain = MillibelsToLinear(ss->header_volume_mb);
+      ref.gain = MillibelsToLinear(accum_vol_mb + int32_t(ss->header_volume_mb));
+      ref.pitch_cents = static_cast<int16_t>(
+          std::clamp<int32_t>(accum_pitch_c + int32_t(ss->header_pitch_cents), -2400, 2400));
+      ref.pitch_var_cents = std::max(accum_pitch_var, ss->header_pitch_var_cents);
       out.push_back(std::move(ref));
     }
     return;
   }
   auto it = graph_nodes_.find(sound_hash);
   if (it == graph_nodes_.end()) return;
+  const int32_t next_vol = accum_vol_mb + int32_t(it->second.header_volume_mb);
+  const int32_t next_pitch = accum_pitch_c + int32_t(it->second.header_pitch_cents);
+  const uint16_t next_pvar = std::max(accum_pitch_var, it->second.header_pitch_var_cents);
   for (uint32_t child : it->second.children) {
     if (out.size() >= max_waves) break;
-    ResolveSoundWaves(child, out, max_waves, depth + 1);
+    ResolveSoundWaves(child, out, max_waves, depth + 1, next_vol, next_pitch, next_pvar);
   }
 }
 
@@ -753,12 +795,17 @@ bool RelMetadataStore::ResolveCarAudio(std::string_view gtav_car_name,
 
   // Resolve Tier 2 resident/vehicles.awc wave stream IDs for doors, suspension, jump land,
   // handbrake, indicator clicks, rev-limiter pops, and turbo dump valve!
-  auto collect_resident_ids = [&](uint32_t hash, std::vector<uint32_t>& dst) {
+  auto collect_resident_ids = [&](uint32_t hash, std::vector<uint32_t>& dst,
+                                  int16_t* out_pitch_c = nullptr, uint16_t* out_pitch_var = nullptr) {
     if (hash == 0) return;
     std::vector<ResolvedWaveRef> refs;
-    ResolveSoundWaves(hash, refs, 6);
+    ResolveSoundWaves(hash, refs, 10);
     for (const auto& r : refs) {
       if (r.awc_rel_path == "banks/resident/vehicles.awc" && r.stream_id29 != 0) {
+        if (dst.empty()) {
+          if (out_pitch_c) *out_pitch_c = r.pitch_cents;
+          if (out_pitch_var) *out_pitch_var = r.pitch_var_cents;
+        }
         if (std::find(dst.begin(), dst.end(), r.stream_id29) == dst.end()) {
           dst.push_back(r.stream_id29);
         }
@@ -777,8 +824,43 @@ bool RelMetadataStore::ResolveCarAudio(std::string_view gtav_car_name,
   collect_resident_ids(car->handbrake_hash, out.tier2_sfx.handbrake);
   collect_resident_ids(car->indicator_on_hash, out.tier2_sfx.indicator_on);
   collect_resident_ids(car->indicator_off_hash, out.tier2_sfx.indicator_off);
-  collect_resident_ids(ge->rev_limiter_pop_hash, out.tier2_sfx.rev_limiter_pop);
-  collect_resident_ids(JoaatLower("dump_valve"), out.tier2_sfx.dump_valve);
+  collect_resident_ids(ge->rev_limiter_pop_hash, out.tier2_sfx.rev_limiter_pop,
+                       &out.tier2_sfx.pop_pitch_cents, &out.tier2_sfx.pop_pitch_var_cents);
+  auto collect_resident_entries = [&](uint32_t hash, std::vector<uint32_t>& dst_ids,
+                                      std::vector<ResidentWaveEntry>* dst_entries) {
+    if (hash == 0) return;
+    std::vector<ResolvedWaveRef> refs;
+    ResolveSoundWaves(hash, refs, 10);
+    for (const auto& r : refs) {
+      if (r.awc_rel_path == "banks/resident/vehicles.awc" && r.stream_id29 != 0) {
+        if (std::find(dst_ids.begin(), dst_ids.end(), r.stream_id29) == dst_ids.end()) {
+          dst_ids.push_back(r.stream_id29);
+          if (dst_entries) {
+            dst_entries->push_back(ResidentWaveEntry{
+                r.stream_id29, r.gain, r.pitch_cents, r.pitch_var_cents});
+          }
+        }
+      }
+    }
+  };
+  if (const Dat151VehicleEngineAudioSettings* ve = FindVehicleEngine(car->engine_hash)) {
+    if (out.tier2_sfx.rev_limiter_pop.empty()) {
+      collect_resident_ids(ve->exhaust_pops_hash, out.tier2_sfx.rev_limiter_pop,
+                           &out.tier2_sfx.pop_pitch_cents, &out.tier2_sfx.pop_pitch_var_cents);
+    }
+    collect_resident_entries(ve->dump_valve_hash, out.tier2_sfx.dump_valve,
+                             &out.tier2_sfx.dump_valve_tracks);
+  }
+  if (out.tier2_sfx.dump_valve.empty()) {
+    collect_resident_entries(JoaatLower("dump_valve"), out.tier2_sfx.dump_valve,
+                             &out.tier2_sfx.dump_valve_tracks);
+  }
+  // Fallback to Rockstar's standard 10-wave GTA V exhaust pop bank (0x68A35E88, +400 +/- 200 cents)
+  // so no performance car ever falls back to synthetic procedural bottle pops!
+  if (out.tier2_sfx.rev_limiter_pop.empty()) {
+    collect_resident_ids(0x68A35E88u, out.tier2_sfx.rev_limiter_pop,
+                         &out.tier2_sfx.pop_pitch_cents, &out.tier2_sfx.pop_pitch_var_cents);
+  }
 
   // Default GTA V indicator relay click from resident/vehicles.awc when car has NULL_SOUND.
   if (out.tier2_sfx.indicator_on.empty()) out.tier2_sfx.indicator_on.push_back(316537440u);

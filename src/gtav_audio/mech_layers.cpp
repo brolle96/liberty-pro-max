@@ -56,6 +56,9 @@ void MechLayers::Reset() {
   bov_amp_ = 0.0f;
   bov_bp_.Reset();
   pop_cooldown_ = 0.0f;
+  overrun_window_ = 0.0f;
+  overrun_pops_left_ = 0;
+  peak_load_before_lift_ = 0.0f;
   bov_fired_this_block_ = false;
   pop_fired_this_block_ = false;
   for (auto& p : pops_) p = PopGrain{};
@@ -145,8 +148,17 @@ void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
     boost_ *= std::exp(-block_dt / 0.12f);
   }
 
-  // Exhaust overrun crackle/pop scheduling.
+  // Exhaust overrun crackle/pop scheduling (GTA V-authentic: brief 1-3 pop burst after lifting off
+  // hard throttle at high RPM, plus high-RPM shifts & rev limiter — never endless coast spam!).
   pop_cooldown_ = std::max(0.0f, pop_cooldown_ - block_dt);
+  overrun_window_ = std::max(0.0f, overrun_window_ - block_dt);
+  if (thr > 0.35f) {
+    peak_load_before_lift_ = std::max(peak_load_before_lift_, thr);
+    overrun_window_ = 0.0f;
+    overrun_pops_left_ = 0;
+  } else {
+    peak_load_before_lift_ *= std::exp(-block_dt / 0.35f);
+  }
   if (in.engine_on && gain > 1e-3f) {
     const bool damaged_misfire = (in.engine_health < 350.0f && rpm > 0.25f);
     auto fire_pop = [&](float strength) {
@@ -158,22 +170,36 @@ void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
       }
     };
     if (in.has_overrun_pops || damaged_misfire) {
-      if (upshifted && rpm > 0.65f && pop_cooldown_ <= 0.0f) {
-        fire_pop(0.75f);
-        pop_cooldown_ = 0.20f;
-      } else if (downshifted && rpm > 0.45f && pop_cooldown_ <= 0.0f) {
-        fire_pop(0.85f);
-        pop_cooldown_ = 0.10f;
+      // Arm a short overrun pop burst ONLY when snapping off real throttle above 55% RPM.
+      if (peak_load_before_lift_ > 0.50f && thr < 0.08f && rpm > 0.55f && overrun_window_ <= 0.0f) {
+        overrun_window_ = 0.55f;
+        overrun_pops_left_ = (rpm > 0.78f) ? (2 + (RandFloat() < 0.45f ? 1 : 0)) : (1 + (RandFloat() < 0.50f ? 1 : 0));
+        peak_load_before_lift_ = 0.0f;
+        pop_cooldown_ = std::max(pop_cooldown_, 0.06f + 0.06f * RandFloat());
+      }
+
+      if (upshifted && rpm > 0.72f && pop_cooldown_ <= 0.0f) {
+        if (RandFloat() < 0.65f) {
+          fire_pop(0.75f);
+          pop_cooldown_ = 0.28f;
+        }
+      } else if (downshifted && rpm > 0.52f && pop_cooldown_ <= 0.0f) {
+        if (RandFloat() < 0.75f) {
+          fire_pop(0.85f);
+          pop_cooldown_ = 0.22f;
+        }
       } else if (in.rev_limiter_active && pop_cooldown_ <= 0.0f) {
-        fire_pop(0.80f);
-        pop_cooldown_ = 0.11f + 0.08f * RandFloat();
-      } else if (rpm > 0.42f && thr < 0.08f && pop_cooldown_ <= 0.0f) {
-        const float intensity = Smoothstep(0.40f, 0.85f, rpm);
-        fire_pop(0.50f + 0.40f * intensity);
-        pop_cooldown_ = 0.085f + (0.19f - 0.08f * intensity) * RandFloat();
+        fire_pop(0.85f);
+        pop_cooldown_ = 0.13f + 0.08f * RandFloat();
+      } else if (overrun_window_ > 0.0f && overrun_pops_left_ > 0 && rpm > 0.48f && thr < 0.08f &&
+                 pop_cooldown_ <= 0.0f) {
+        const float intensity = Smoothstep(0.48f, 0.88f, rpm);
+        fire_pop(0.55f + 0.35f * intensity);
+        --overrun_pops_left_;
+        pop_cooldown_ = 0.13f + 0.14f * RandFloat();
       } else if (damaged_misfire && pop_cooldown_ <= 0.0f) {
         fire_pop(0.70f);
-        pop_cooldown_ = 0.25f + 0.45f * RandFloat();
+        pop_cooldown_ = 0.30f + 0.50f * RandFloat();
       }
     }
   }

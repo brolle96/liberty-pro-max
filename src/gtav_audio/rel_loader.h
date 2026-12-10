@@ -150,13 +150,17 @@ struct Dat54GranularSound {
 struct Dat54SimpleSound {
   uint32_t name_hash = 0;
   int16_t header_volume_mb = 0;
+  int16_t header_pitch_cents = 0;
+  uint16_t header_pitch_var_cents = 0;
   uint32_t container_hash = 0;
   uint32_t file_hash = 0;
 };
 
 struct Dat54GraphNode {
-  uint8_t type_id = 0;  // 1=Looping, 13=Multitrack, 14=Randomized, 32=SoundSet
+  uint8_t type_id = 0;  // 1=Looping, 6=Wrapper, 13=Multitrack, 14=Randomized, 32=SoundSet
   int16_t header_volume_mb = 0;
+  int16_t header_pitch_cents = 0;
+  uint16_t header_pitch_var_cents = 0;
   std::vector<uint32_t> children;
 };
 
@@ -164,6 +168,15 @@ struct ResolvedWaveRef {
   std::string awc_rel_path;  // e.g. "banks/resident/vehicles.awc"
   uint32_t stream_id29 = 0;
   float gain = 1.0f;
+  int16_t pitch_cents = 0;
+  uint16_t pitch_var_cents = 0;
+};
+
+struct ResidentWaveEntry {
+  uint32_t stream_id29 = 0;
+  float gain = 1.0f;
+  int16_t pitch_cents = 0;
+  uint16_t pitch_var_cents = 0;
 };
 
 struct Tier2SfxBankRefs {
@@ -178,7 +191,12 @@ struct Tier2SfxBankRefs {
   std::vector<uint32_t> indicator_on;
   std::vector<uint32_t> indicator_off;
   std::vector<uint32_t> rev_limiter_pop;
+  int16_t pop_pitch_cents = 400;        // Rockstar Dat54 Pitch (e.g. +400 cents on 0x68A35E88)
+  uint16_t pop_pitch_var_cents = 200;   // Rockstar Dat54 PitchVariance (e.g. +-200 cents)
   std::vector<uint32_t> dump_valve;
+  std::vector<ResidentWaveEntry> dump_valve_tracks;  // Multitrack layers with exact Dat54 vol/pitch
+  int16_t dump_pitch_cents = 0;
+  uint16_t dump_pitch_var_cents = 100;
   float brake_squeek_factor = 0.0f;
 };
 
@@ -253,7 +271,9 @@ class RelMetadataStore {
   bool ResolveCarAudio(std::string_view gtav_car_name, ResolvedCarAudio& out) const;
   bool ResolveContainerRelPath(uint32_t container_hash, std::string& out_rel_path) const;
   void ResolveSoundWaves(uint32_t sound_hash, std::vector<ResolvedWaveRef>& out,
-                         size_t max_waves = 8, int depth = 0) const;
+                         size_t max_waves = 8, int depth = 0,
+                         int32_t accum_vol_mb = 0, int32_t accum_pitch_c = 0,
+                         uint16_t accum_pitch_var = 0) const;
 
   const Dat151CarAudioSettings* FindCarSettings(uint32_t hash) const;
   const Dat151GranularEngineAudioSettings* FindGranularEngine(uint32_t hash) const;
