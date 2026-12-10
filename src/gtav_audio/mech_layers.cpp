@@ -56,6 +56,8 @@ void MechLayers::Reset() {
   bov_amp_ = 0.0f;
   bov_bp_.Reset();
   pop_cooldown_ = 0.0f;
+  bov_fired_this_block_ = false;
+  pop_fired_this_block_ = false;
   for (auto& p : pops_) p = PopGrain{};
 }
 
@@ -99,6 +101,8 @@ void MechLayers::TriggerPop(float strength, float rpm_norm, float sample_rate) {
 
 void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
                            float* engine_inout, float* exhaust_inout, size_t frames) {
+  bov_fired_this_block_ = false;
+  pop_fired_this_block_ = false;
   if (!engine_inout || !exhaust_inout || frames == 0 || sample_rate == 0) return;
 
   const float sr = float(sample_rate);

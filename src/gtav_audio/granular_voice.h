@@ -135,7 +135,8 @@ class GranularEngineVoice {
   float smoothed_rpm_ = 0.0f;
   float smoothed_load_ = 0.0f;
   float smoothed_gain_ = 0.0f;
-  float prev_rpm_for_deriv_ = 0.0f;
+  float prev_smoothed_rpm_ = 0.0f;
+  float smoothed_rpm_deriv_ = 0.0f;
 
   // Gear-change wobble + clutch dip state.
   uint32_t last_shift_seq_ = 0;

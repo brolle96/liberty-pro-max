@@ -702,7 +702,7 @@ bool RelMetadataStore::ResolveCarAudio(std::string_view gtav_car_name,
     if (i == kChEngineAccel || i == kChExhaustAccel) mb += ge->accel_vol_pre_mb;
     else if (i == kChEngineDecel || i == kChExhaustDecel) mb += ge->decel_vol_pre_mb;
     else mb += ge->idle_vol_pre_mb;
-    t.channel_gain[i] = std::clamp(MillibelsToLinear(mb), 0.15f, 2.2f);
+    t.channel_gain[i] = (mb <= -9000) ? 0.0f : std::clamp(MillibelsToLinear(mb), 0.15f, 2.2f);
     if (i < kChEngineIdle) max_rev_gain = std::max(max_rev_gain, t.channel_gain[i]);
   }
   if (max_rev_gain > 1.0f) {

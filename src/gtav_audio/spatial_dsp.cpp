@@ -283,24 +283,33 @@ void TunnelReverbFdn::Reset() {
   idx_.fill(0);
   damp_lp_.fill(0.0f);
   smoothed_wet_ = 0.0f;
+  active_tail_ = false;
 }
 
 void TunnelReverbFdn::ProcessSample(float input, float sample_rate, float wet_gain,
                                     float& out_fl, float& out_fr, float& out_bl, float& out_br) {
-  const float wet_alpha = 1.0f - std::exp(-1.0f / std::max(1.0f, sample_rate * 0.12f));
-  smoothed_wet_ += (std::clamp(wet_gain, 0.0f, 0.65f) - smoothed_wet_) * wet_alpha;
+  const float target_wet = std::clamp(wet_gain, 0.0f, 0.65f);
+  if (sample_rate != cached_sr_ && sample_rate > 0.0f) {
+    cached_sr_ = sample_rate;
+    wet_alpha_ = 1.0f - std::exp(-1.0f / std::max(1.0f, sample_rate * 0.12f));
+    damp_a_ = 1.0f - std::exp(-kTwoPi * 4200.0f / std::max(8000.0f, sample_rate));
+  }
 
-  if (smoothed_wet_ < 1e-4f && std::fabs(input) < 1e-5f) {
+  smoothed_wet_ += (target_wet - smoothed_wet_) * wet_alpha_;
+
+  // Outdoors bypass: zero per-sample FDN cost once wet envelope reaches silence.
+  if (smoothed_wet_ < 1e-4f && target_wet < 1e-4f) {
+    if (active_tail_) Reset();
     out_fl = out_fr = out_bl = out_br = 0.0f;
     return;
   }
+  active_tail_ = true;
 
   // Read delayed outputs + apply concrete-wall 1-pole HF damping (~4.2 kHz).
-  const float damp_a = 1.0f - std::exp(-kTwoPi * 4200.0f / std::max(8000.0f, sample_rate));
   float y[kLines];
   for (size_t i = 0; i < kLines; ++i) {
     const float raw = buf_[i][idx_[i]];
-    damp_lp_[i] += damp_a * (raw - damp_lp_[i]);
+    damp_lp_[i] += damp_a_ * (raw - damp_lp_[i]);
     y[i] = damp_lp_[i];
   }
 

@@ -343,11 +343,11 @@ class Walk:
             return f'FrWr<{t}>(Fr, {self.fidx(e)}, {val});'
         return f'Wr<{t}>({e}, {val});'
 
-    def jump(self, a, t):
+    def jump(self, a, t, can_emit=True):
         self.fk.setdefault(t, set()).add(self.flags)
         if t in self.kept and self.kept[t] != self.flags and not self.tolerant:
             fail(a, f'flags differ on the way to {t:08X}, used there')
-        if t in self.at and self.after_call and self.fd == 0 and self.at[t][2] == 1:
+        if can_emit and t in self.at and self.after_call and self.fd == 0 and self.at[t][2] == 1:
             self.st(a, 0)
         st = (self.base, self.sd, self.fd) if local else ('guest', 0, self.fd)
         if t in self.at and self.at[t] != st and not self.tolerant:
@@ -1094,13 +1094,13 @@ class Walk:
             v = self.load(a, o[0]) if m else o[0]
             self.E(f'  switch ({v}) {{')
             for t in sorted(set(JT[a])):
-                self.jump(a, t)
+                self.jump(a, t, can_emit=False)
                 self.E(f'    case {t:#x}u: goto L_{t:08X};')
             self.E('    default: __builtin_trap();  // not in the table Ghidra found')
             self.E('  }')
             return
         t = int(o[0], 16)
-        self.jump(a, t)
+        self.jump(a, t, can_emit=(mn == 'jmp'))
         if mn == 'jmp':
             self.E(f'  goto L_{t:08X};')
             return

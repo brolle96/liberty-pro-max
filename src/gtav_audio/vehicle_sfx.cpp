@@ -104,15 +104,25 @@ void VehicleSfxEngine::TriggerExhaustPop(const Tier2SfxBankRefs* refs, float gai
 void VehicleSfxEngine::TriggerDoorEvent(const Tier2SfxBankRefs* refs, uint8_t kind,
                                         float gain, uint32_t out_rate) {
   if (!refs || gain <= 1e-4f) return;
-  if (kind == 0) {  // open
+  // kind: 0 = door open, 1 = door close, 2 = boot/hood open, 3 = boot/hood close,
+  //       bit 7 (0x80) = soft close flag.
+  const bool is_soft = (kind & 0x80u) != 0u;
+  const uint8_t base_kind = kind & 0x7Fu;
+  const bool is_open = (base_kind == 0u || base_kind == 2u);
+  const bool is_boot = (base_kind == 2u || base_kind == 3u);
+  const float pan = is_boot ? 0.0f : -0.25f;
+
+  if (is_open) {
     if (door_event_open_cd_ > 0.0f) return;
     door_event_open_cd_ = 0.26f;
-    TriggerFromList(refs->door_open, 0.34f * gain, -0.25f, 0.04f, out_rate);
-  } else {  // close (1) or slam (2) — shared 260 ms cooldown ensures single crisp slam!
+    const auto& list = (is_boot && !refs->boot_open.empty()) ? refs->boot_open : refs->door_open;
+    TriggerFromList(list, 0.34f * gain, pan, 0.04f, out_rate);
+  } else {
     if (door_event_close_cd_ > 0.0f) return;
     door_event_close_cd_ = 0.26f;
-    const float vol = (kind == 2) ? 0.44f : 0.36f;
-    TriggerFromList(refs->door_close, vol * gain, -0.25f, 0.05f, out_rate);
+    const auto& list = (is_boot && !refs->boot_close.empty()) ? refs->boot_close : refs->door_close;
+    const float vol = is_soft ? 0.28f : 0.42f;
+    TriggerFromList(list, vol * gain, pan, 0.05f, out_rate);
   }
 }
 

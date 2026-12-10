@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "hook_util.h"
 #include "option.h"
@@ -105,11 +106,16 @@ constexpr uint32_t kDoorAngleFloat = 0x1Cu;  // live float open angle (radians)
 constexpr uint32_t kModelGameName = 0x60u;
 
 // O(1) zero-allocation model_index -> uppercase game name + bank_id cache.
+// Lock-free fast path on state.load(acquire) != 0; tiny mutex only on first-time lookup.
 struct ModelCacheEntry {
-  uint8_t state = 0;  // 0 = unresolved, 1 = valid, 2 = invalid
+  std::atomic<uint8_t> state{0};  // 0 = unresolved, 1 = valid, 2 = invalid
   int16_t bank_id = -1;
   char name[16] = {};
 };
+
+inline float SafeFinite(float v, float fallback = 0.0f) {
+  return std::isfinite(v) ? v : fallback;
+}
 
 struct AiTrackerEntry {
   VehicleTelemetry telem{};
@@ -123,7 +129,9 @@ struct AiTrackerEntry {
 struct ProducerState {
   TripleBuffer<AudioSceneSnapshot> bus;
   std::atomic<uint32_t> bonnet_cam_frame{0};
-  std::atomic_flag producer_lock = ATOMIC_FLAG_INIT;
+  std::atomic<bool> active{false};
+  std::mutex producer_mu;  // guards producer state only (NEVER touched by RT audio mixer thread!)
+  std::mutex model_cache_mu;
 
   uint64_t publish_seq = 0;
   uint32_t last_player_veh = 0;
@@ -145,21 +153,10 @@ struct ProducerState {
   uint32_t last_onfoot_publish_frame = 0;
 
   uint32_t last_log_clock_ms = 0;
-  bool initialized = false;
 };
 
 ProducerState g_state;
 ModelCacheEntry g_model_cache[kModelInfoCount];
-
-struct ScopedProducerTryLock {
-  std::atomic_flag& flag;
-  bool locked;
-  explicit ScopedProducerTryLock(std::atomic_flag& f)
-      : flag(f), locked(!f.test_and_set(std::memory_order_acquire)) {}
-  ~ScopedProducerTryLock() {
-    if (locked) flag.clear(std::memory_order_release);
-  }
-};
 
 uint32_t PlayerPed() {
   const uint32_t idx = Rd32(kPlayerIndex);
@@ -190,11 +187,14 @@ const ModelCacheEntry& ResolveModelInfo(int16_t model_index, uint32_t vehicle_ty
   static const ModelCacheEntry kEmpty{};
   if (model_index < 0 || model_index >= kModelInfoCount) return kEmpty;
   ModelCacheEntry& entry = g_model_cache[model_index];
-  if (entry.state != 0) return entry;
+  if (entry.state.load(std::memory_order_acquire) != 0) return entry;
+
+  std::lock_guard<std::mutex> lk(g_state.model_cache_mu);
+  if (entry.state.load(std::memory_order_relaxed) != 0) return entry;
 
   const uint32_t info = Rd32(kModelInfos + 4u * uint32_t(model_index));
   if (!info) {
-    entry.state = 2;
+    entry.state.store(2, std::memory_order_release);
     return entry;
   }
 
@@ -210,7 +210,7 @@ const ModelCacheEntry& ResolveModelInfo(int16_t model_index, uint32_t vehicle_ty
   }
   entry.name[len] = '\0';
   entry.bank_id = ResolveMappedBankId(entry.name, vehicle_type);
-  entry.state = (len >= 2) ? 1 : 2;
+  entry.state.store((len >= 2) ? 1 : 2, std::memory_order_release);
   return entry;
 }
 
@@ -218,16 +218,16 @@ WorldAudioState ReadWorldState() {
   WorldAudioState w;
   w.clock_ms = Rd32(kClockMs);
   w.frame = Rd32(kFrameCounter);
-  w.time_step = RdF32(kTimeStep);
+  w.time_step = SafeFinite(RdF32(kTimeStep), 0.0f);
   w.time_scale = ClampTimeScale(RdF32(kTimeScale));
-  w.rain_wetness = std::clamp(RdF32(kRainWetness), 0.0f, 1.0f);
+  w.rain_wetness = std::clamp(SafeFinite(RdF32(kRainWetness), 0.0f), 0.0f, 1.0f);
   w.sfx_volume = Rd32(kSfxVolume);
   w.sfx_gain = ComputeSfxGain(w.sfx_volume);
   w.menu_active = Rd8(kMenuActive) != 0;
   w.loadscreen_shown = Rd8(kLoadscreenShown) != 0;
   w.cutscene_active = Rd32(kCutsceneState) != 0;
   w.interior_scene = Rd8(kInteriorScene) != 0;
-  w.interior_fade = std::clamp(RdF32(kInteriorFade), 0.0f, 1.0f);
+  w.interior_fade = std::clamp(SafeFinite(RdF32(kInteriorFade), 0.0f), 0.0f, 1.0f);
   w.active_audio_zone_boxes = int32_t(Rd32(kAudioZoneActiveBoxes));
   return w;
 }
@@ -251,11 +251,22 @@ ListenerTelemetry ReadListener(const ::recomp::Ctx& c, uint32_t current_frame) {
 
   const uint32_t mat_va = kAudioEnv + (buf_slot << 6);
   const uint32_t vel_va = kAudioEnv + ((buf_slot + 0x144u) << 4);
-  out.right = {RdF32(mat_va + 0x00u), RdF32(mat_va + 0x04u), RdF32(mat_va + 0x08u)};
-  out.forward = {RdF32(mat_va + 0x10u), RdF32(mat_va + 0x14u), RdF32(mat_va + 0x18u)};
-  out.up = {RdF32(mat_va + 0x20u), RdF32(mat_va + 0x24u), RdF32(mat_va + 0x28u)};
-  out.pos = {RdF32(mat_va + 0x30u), RdF32(mat_va + 0x34u), RdF32(mat_va + 0x38u)};
-  out.vel = {RdF32(vel_va + 0x00u), RdF32(vel_va + 0x04u), RdF32(vel_va + 0x08u)};
+  auto finite_vec = [](const Vec3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+  };
+  const Vec3 right = {RdF32(mat_va + 0x00u), RdF32(mat_va + 0x04u), RdF32(mat_va + 0x08u)};
+  const Vec3 forward = {RdF32(mat_va + 0x10u), RdF32(mat_va + 0x14u), RdF32(mat_va + 0x18u)};
+  const Vec3 up = {RdF32(mat_va + 0x20u), RdF32(mat_va + 0x24u), RdF32(mat_va + 0x28u)};
+  const Vec3 pos = {RdF32(mat_va + 0x30u), RdF32(mat_va + 0x34u), RdF32(mat_va + 0x38u)};
+  const Vec3 vel = {RdF32(vel_va + 0x00u), RdF32(vel_va + 0x04u), RdF32(vel_va + 0x08u)};
+  if (!finite_vec(right) || !finite_vec(forward) || !finite_vec(up) || !finite_vec(pos)) {
+    return out;
+  }
+  out.right = right;
+  out.forward = forward;
+  out.up = up;
+  out.pos = pos;
+  out.vel = finite_vec(vel) ? vel : Vec3{};
   out.valid = true;
   return out;
 }
@@ -346,19 +357,19 @@ VehicleTelemetry ReadVehicle(uint32_t veh, uint32_t vars_ptr, bool is_player, ui
     v.max_skid_intensity = max_skid;
   }
 
-  v.gas_pedal = RdF32(veh + kVehGasPedal);
-  v.brake_pedal = RdF32(veh + kVehBrakePedal);
-  v.engine_health = RdF32(veh + kVehEngineHealth);
+  v.gas_pedal = SafeFinite(RdF32(veh + kVehGasPedal), 0.0f);
+  v.brake_pedal = SafeFinite(RdF32(veh + kVehBrakePedal), 0.0f);
+  v.engine_health = SafeFinite(RdF32(veh + kVehEngineHealth), 1000.0f);
 
   if (vars_ptr) {
     v.gear = int32_t(Rd32(vars_ptr + kVarsGear));
-    v.raw_revs = RdF32(vars_ptr + kVarsRawRevs);
-    v.raw_throttle = RdF32(vars_ptr + kVarsRawThrottle);
-    v.drive_wheel_speed = RdF32(vars_ptr + kVarsDriveWheelSpeed);
-    v.speed_ratio = RdF32(vars_ptr + kVarsSpeedRatio);
+    v.raw_revs = SafeFinite(RdF32(vars_ptr + kVarsRawRevs), 0.0f);
+    v.raw_throttle = SafeFinite(RdF32(vars_ptr + kVarsRawThrottle), 0.0f);
+    v.drive_wheel_speed = SafeFinite(RdF32(vars_ptr + kVarsDriveWheelSpeed), 0.0f);
+    v.speed_ratio = SafeFinite(RdF32(vars_ptr + kVarsSpeedRatio), 0.0f);
   } else {
     v.gear = int32_t(int16_t(Rd16(veh + kVehCurrentGear)));
-    v.raw_revs = RdF32(veh + kVehEngineRevs);
+    v.raw_revs = SafeFinite(RdF32(veh + kVehEngineRevs), 0.0f);
     v.raw_throttle = std::fabs(v.gas_pedal);
   }
 
@@ -368,10 +379,20 @@ VehicleTelemetry ReadVehicle(uint32_t veh, uint32_t vars_ptr, bool is_player, ui
   v.cabin_openness = ComputeCabinOpenness(v.vehicle_type, v.door_open_mask);
 
   const uint32_t mat = Rd32(veh + kVehMatrix);
+  bool mat_valid = false;
   if (mat) {
-    v.forward = {RdF32(mat + 0x10u), RdF32(mat + 0x14u), RdF32(mat + 0x18u)};
-    v.up = {RdF32(mat + 0x20u), RdF32(mat + 0x24u), RdF32(mat + 0x28u)};
-    v.pos = {RdF32(mat + 0x30u), RdF32(mat + 0x34u), RdF32(mat + 0x38u)};
+    const Vec3 fwd = {RdF32(mat + 0x10u), RdF32(mat + 0x14u), RdF32(mat + 0x18u)};
+    const Vec3 up = {RdF32(mat + 0x20u), RdF32(mat + 0x24u), RdF32(mat + 0x28u)};
+    const Vec3 pos = {RdF32(mat + 0x30u), RdF32(mat + 0x34u), RdF32(mat + 0x38u)};
+    auto finite_vec = [](const Vec3& q) {
+      return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+    };
+    if (finite_vec(fwd) && finite_vec(up) && finite_vec(pos)) {
+      v.forward = fwd;
+      v.up = up;
+      v.pos = pos;
+      mat_valid = true;
+    }
   }
 
   if (is_player) {
@@ -390,7 +411,7 @@ VehicleTelemetry ReadVehicle(uint32_t veh, uint32_t vars_ptr, bool is_player, ui
     }
     v.shift_seq = g_state.player_shift_seq;
 
-    if (mat) {
+    if (mat_valid) {
       if (g_state.has_prev_pos && clock_ms > g_state.prev_pos_clock_ms) {
         const float dt = float(clock_ms - g_state.prev_pos_clock_ms) * 0.001f;
         const float dx = v.pos.x - g_state.prev_pos.x;
@@ -443,10 +464,13 @@ void MaybeLogTelemetry(const AudioSceneSnapshot& snap, const char* event_tag) {
 
 // Update AI pool entry for a non-player ground vehicle and return whether it is currently
 // selected in the top-8 active spatial AI set.
+// Scans the full pool for an existing (veh, handle) match before taking a free slot so
+// expiring lower slots never duplicate active AI vehicles!
 bool UpdateAiTracker(uint32_t veh, uint32_t vars_ptr, uint32_t clock_ms,
                      float stock_engine_db, float stock_exhaust_db, bool muted) {
   const uint32_t handle = VehicleHandle(veh);
   AiTrackerEntry* slot = nullptr;
+  AiTrackerEntry* free_slot = nullptr;
   AiTrackerEntry* oldest = &g_state.ai_pool[0];
 
   for (size_t i = 0; i < kAiTrackerCapacity; ++i) {
@@ -455,14 +479,15 @@ bool UpdateAiTracker(uint32_t veh, uint32_t vars_ptr, uint32_t clock_ms,
       slot = &e;
       break;
     }
-    if (!e.telem.valid) {
-      slot = &e;
-      break;
+    if (!e.telem.valid && !free_slot) {
+      free_slot = &e;
     }
-    if (e.last_seen_ms < oldest->last_seen_ms) oldest = &e;
+    if (e.telem.valid && (!oldest->telem.valid || e.last_seen_ms < oldest->last_seen_ms)) {
+      oldest = &e;
+    }
   }
   if (!slot) {
-    slot = oldest;
+    slot = free_slot ? free_slot : oldest;
     *slot = AiTrackerEntry{};
   }
 
@@ -511,10 +536,12 @@ void PopulateActiveAiVehicles(AudioSceneSnapshot& dst, uint32_t player_veh) {
     AiTrackerEntry& e = g_state.ai_pool[i];
     e.in_active_set = false;
     if (!e.telem.valid) continue;
-    // Expire entries that haven't ticked in > 350 ms or became the player's car.
+    // Expire entries that haven't ticked in > 350 ms, jumped backwards on save reload, or became player's car.
+    const bool clock_rewound = (now < e.last_seen_ms);
+    const uint32_t age_ms = clock_rewound ? 0xFFFFFFFFu : (now - e.last_seen_ms);
     if (e.telem.vehicle_ptr == player_veh || !e.telem.engine_on || e.telem.bank_id < 0 ||
-        (now >= e.last_seen_ms && (now - e.last_seen_ms) > 350u)) {
-      if (e.telem.vehicle_ptr == player_veh || (now >= e.last_seen_ms && (now - e.last_seen_ms) > 600u)) {
+        age_ms > 350u) {
+      if (e.telem.vehicle_ptr == player_veh || age_ms > 600u) {
         e = AiTrackerEntry{};
       }
       continue;
@@ -635,32 +662,38 @@ bool Dat10SubmixEnabled() {
 }
 
 void Init() {
-  if (g_state.initialized) return;
-  g_state.initialized = true;
-  if (!Enabled()) return;
+  if (g_state.active.exchange(true, std::memory_order_acq_rel)) return;
+  if (!Enabled()) {
+    g_state.active.store(false, std::memory_order_release);
+    return;
+  }
   MixerBridgeInit();
-  std::fprintf(stderr, "gtav_audio: initialized (tier 2: ai=%d reverb=%d sfx=%d mute_stock=%d log=%d)\n",
+  std::fprintf(stderr, "gtav_audio: initialized (tier 2: ai=%d reverb=%d sfx=%d dat10=%d mute_stock=%d log=%d)\n",
                int(AiTrafficEnabled()), int(TunnelReverbEnabled()), int(Tier2SfxEnabled()),
-               int(MuteStockEngineEnabled()), int(TelemetryLogEnabled()));
+               int(Dat10SubmixEnabled()), int(MuteStockEngineEnabled()), int(TelemetryLogEnabled()));
 }
 
 void Shutdown() {
-  if (!g_state.initialized) return;
-  g_state.initialized = false;
+  if (!g_state.active.exchange(false, std::memory_order_acq_rel)) return;
   MixerBridgeShutdown();
   if (Enabled() && TelemetryLogEnabled()) {
+    uint64_t seq = 0;
+    {
+      std::lock_guard<std::mutex> lk(g_state.producer_mu);
+      seq = g_state.publish_seq;
+    }
     std::fprintf(stderr, "gtav_audio: shutdown (published %llu snapshots)\n",
-                 static_cast<unsigned long long>(g_state.publish_seq));
+                 static_cast<unsigned long long>(seq));
   }
 }
 
 void StampBonnetCamFrame(uint32_t frame) {
-  if (!Enabled()) return;
+  if (!g_state.active.load(std::memory_order_acquire)) return;
   g_state.bonnet_cam_frame.store(frame, std::memory_order_relaxed);
 }
 
 void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, uint32_t vars_ptr) {
-  if (!Enabled() || !audio_entity || !vars_ptr) return;
+  if (!g_state.active.load(std::memory_order_acquire) || !audio_entity || !vars_ptr) return;
 
   const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
   if (!veh) return;
@@ -672,14 +705,14 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
   const uint32_t veh_type = Rd32(veh + kVehType);
   const int16_t model_idx = int16_t(Rd16(veh + kVehModelIndex));
 
-  ScopedProducerTryLock guard(g_state.producer_lock);
-  if (!guard.locked) return;
-
   EnsureMixerAttached();
 
   const ModelCacheEntry& info = ResolveModelInfo(model_idx, veh_type);
-  const float stock_engine_db = RdF32(vars_ptr + kVarsEngineVolDb);
-  const float stock_exhaust_db = RdF32(vars_ptr + kVarsExhaustVolDb);
+  const float stock_engine_db = SafeFinite(RdF32(vars_ptr + kVarsEngineVolDb), 0.0f);
+  const float stock_exhaust_db = SafeFinite(RdF32(vars_ptr + kVarsExhaustVolDb), 0.0f);
+
+  std::lock_guard<std::mutex> guard(g_state.producer_mu);
+  if (!g_state.active.load(std::memory_order_acquire)) return;
 
   int16_t active_bank_id = -1;
   bool mute = false;
@@ -714,14 +747,14 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
 }
 
 void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity) {
-  if (!Enabled() || !audio_entity) return;
+  if (!g_state.active.load(std::memory_order_acquire) || !audio_entity) return;
 
   const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
   const uint32_t ped = PlayerPed();
   const uint32_t player_veh = PlayerVehicle(ped);
 
-  ScopedProducerTryLock guard(g_state.producer_lock);
-  if (!guard.locked) return;
+  std::lock_guard<std::mutex> guard(g_state.producer_mu);
+  if (!g_state.active.load(std::memory_order_acquire)) return;
 
   // Case 1: player exited their previous vehicle — clear player slot cleanly.
   if (player_veh == 0u && g_state.last_player_veh != 0u) {
@@ -738,8 +771,11 @@ void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity) {
   }
 }
 
-bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind) {
-  if (!Enabled() || !Tier2SfxEnabled() || !audio_entity || !IsResidentBankReady()) return false;
+bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bone, bool is_soft) {
+  if (!g_state.active.load(std::memory_order_acquire) || !Tier2SfxEnabled() ||
+      !audio_entity || !IsResidentBankReady()) {
+    return false;
+  }
   const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
   if (!veh) return false;
   const uint32_t veh_type = Rd32(veh + kVehType);
@@ -761,42 +797,31 @@ bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind) {
   }
   if (!near_player) return false;
 
-  ScopedProducerTryLock guard(g_state.producer_lock);
-  if (!guard.locked) return false;
+  // Lock-free fast-path model cache lookup (zero contention with producer_mu!).
   const int16_t model_idx = int16_t(Rd16(veh + kVehModelIndex));
   const ModelCacheEntry& info = ResolveModelInfo(model_idx, veh_type);
   if (info.bank_id < 0) return false;
   const auto* prof = GetVehicleMap().GetProfile(info.bank_id);
   if (!prof) return false;
-  if (kind == 0 && prof->tier2_sfx.door_open.empty()) return false;
-  if (kind != 0 && prof->tier2_sfx.door_close.empty()) return false;
 
-  PushDoorEvent(info.bank_id, kind);
+  // Route hood (0x27) & trunk/boot (0x28) to boot_open/boot_close; others to side door_open/door_close.
+  const bool is_boot = (door_bone == 0x27u || door_bone == 0x28u);
+  const bool is_open = (kind == 0u);
+  if (is_open) {
+    if (is_boot && prof->tier2_sfx.boot_open.empty() && prof->tier2_sfx.door_open.empty()) return false;
+    if (!is_boot && prof->tier2_sfx.door_open.empty()) return false;
+  } else {
+    if (is_boot && prof->tier2_sfx.boot_close.empty() && prof->tier2_sfx.door_close.empty()) return false;
+    if (!is_boot && prof->tier2_sfx.door_close.empty()) return false;
+  }
+
+  uint8_t packed_kind = is_boot ? (is_open ? 2u : 3u) : (is_open ? 0u : 1u);
+  if (is_soft) packed_kind |= 0x80u;
+  PushDoorEvent(info.bank_id, packed_kind);
   return true;
 }
 
-bool ShouldMuteStockTurbo(uint32_t audio_entity) {
-  if (!Enabled() || !audio_entity) return false;
-  const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
-  if (!veh) return false;
-  const uint32_t ped = PlayerPed();
-  const uint32_t player_veh = PlayerVehicle(ped);
-  if (veh != player_veh && !(ped != 0u && Rd32(veh + kVehDriver) == ped)) return false;
-
-  const uint32_t veh_type = Rd32(veh + kVehType);
-  if (!IsSupportedGroundVehicle(veh_type)) return false;
-  ScopedProducerTryLock guard(g_state.producer_lock);
-  if (!guard.locked) return false;
-  const int16_t model_idx = int16_t(Rd16(veh + kVehModelIndex));
-  const ModelCacheEntry& info = ResolveModelInfo(model_idx, veh_type);
-  return info.bank_id >= 0 && IsBankReady(info.bank_id);
-}
-
-bool ShouldMuteStockDoors(uint32_t) {
-  // 0x008340E0 stays active for door physics timestamps; TryInterceptDoorSound handles
-  // 0x008302A0/0x008303A0/0x00830560 cleanly across all callers!
-  return false;
-}
+bool ShouldMuteStockDoors(uint32_t) { return false; }
 
 const AudioSceneSnapshot& ConsumeSnapshot() { return g_state.bus.ReadLatest(); }
 

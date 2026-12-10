@@ -260,8 +260,10 @@ bool LoadAwcFromMemory(const uint8_t* data, size_t size, AwcBank& out,
         gr.pitch_hz = RdF32(gp + 4);
         gr.peak_low = Rd16(gp + 8);
         gr.peak_high = Rd16(gp + 10);
-        if ((!std::isfinite(gr.pitch_hz) || gr.pitch_hz <= 0.5f) && st.sample_rate > 0) {
-          gr.pitch_hz = float(st.sample_rate) / float(gr.sample_end - gr.sample_start);
+        if (!std::isfinite(gr.pitch_hz) || gr.pitch_hz <= 0.5f) {
+          gr.pitch_hz = (st.sample_rate > 0)
+                            ? (float(st.sample_rate) / float(gr.sample_end - gr.sample_start))
+                            : 15.0f;
         }
 
         const uint32_t idx = static_cast<uint32_t>(st.grains.size());

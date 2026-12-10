@@ -36,15 +36,14 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
 void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity);
 
 // Phase B native audio cluster hooks (src/native_audio.cpp):
-// - kind: 0 = door open (0x008302A0), 1 = door close (0x008303A0), 2 = door slam (0x00830560)
+// - kind: 0 = door open (0x008302A0), 1 = door close (0x008303A0)
+// - door_bone: 0x27 = bonnet/hood, 0x28 = boot/trunk, other = side door
+// - is_soft: true for soft/damaged shut in 0x008303A0
 //   Returns true if GTA V resident/vehicles.awc handled the door sound (skip GTA IV stock).
-bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind);
+bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bone = 0,
+                           bool is_soft = false);
 
-// Returns true when GTA V turbo/induction is actively replacing stock 0x0082C720 for this vehicle.
-bool ShouldMuteStockTurbo(uint32_t audio_entity);
-
-// Legacy hook compatibility (0x008340E0 now stays active for door physics timestamps while
-// 0x008302A0/0x008303A0/0x00830560 intercept every door sound cleanly).
+// Legacy hook compatibility.
 bool ShouldMuteStockDoors(uint32_t audio_entity);
 
 // Consumer entry point for the real-time audio mixer thread (wait-free).

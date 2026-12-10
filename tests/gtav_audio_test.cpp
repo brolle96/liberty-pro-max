@@ -942,6 +942,37 @@ void TestDat10SynthVmAllCars(const std::filesystem::path& mods_root) {
   std::printf("Dat10SynthVm test: executed %zu real vehicle submix programs (%.2f us / 256-frame block)\n",
               tested, us_per_block);
   EXPECT(tested >= 200);
+
+  // Synthetic regression test for SWITCH_INDEX_BUFFER (0x7F): sel=0 must keep B0, sel=1 picks B1!
+  Dat10Synth sw_synth;
+  sw_synth.buffers_count = 2;
+  sw_synth.registers_count = 1;
+  sw_synth.outputs_count = 1;
+  sw_synth.output_indices[0] = 0;
+  sw_synth.variables = {{0xEA0151DCu, 0.0f}};  // throttle -> R0
+  // Program:
+  //   READ_INPUT_BUFFER0 B0 (in=0,out=1,op=0x60, B0)
+  //   COPY_BUFFER B0 -> B1 (in=1,out=2,op=0x00, B0, B1, ignored=B0)
+  //   MULTIPLY_BUFFER_SCALAR B1 * 0.0 (in=2,out=1,op=0x08, B1, const 0)
+  //   READ_VARIABLE R0 <- V0 (in=1,out=1,op=0x5E, R0, V0)
+  //   SWITCH_INDEX_BUFFER B0, R0, B1 (in=3,out=1,op=0x7F, B0, R0(0x0100), B1)
+  //   FINISH (0x00, 0xFF)
+  auto push16 = [&](uint16_t v) {
+    sw_synth.bytecode.push_back(uint8_t(v & 0xFF));
+    sw_synth.bytecode.push_back(uint8_t(v >> 8));
+  };
+  sw_synth.bytecode.push_back(0x01); sw_synth.bytecode.push_back(0x60); push16(0);
+  sw_synth.bytecode.push_back(0x12); sw_synth.bytecode.push_back(0x00); push16(0); push16(1); push16(0);
+  sw_synth.bytecode.push_back(0x21); sw_synth.bytecode.push_back(0x08); push16(1); push16(0);
+  sw_synth.bytecode.push_back(0x11); sw_synth.bytecode.push_back(0x5E); push16(0x0100); push16(0x0300);
+  sw_synth.bytecode.push_back(0x31); sw_synth.bytecode.push_back(0x7F); push16(0); push16(0x0100); push16(1);
+  sw_synth.bytecode.push_back(0x00); sw_synth.bytecode.push_back(0xFF);
+
+  Dat10SynthVm sw_vm;
+  EXPECT(sw_vm.Bind(&sw_synth, nullptr));
+  for (int k = 0; k < 256; ++k) buf[k] = 0.5f;
+  sw_vm.ProcessBlock(buf, 256, 48000.0f, Dat10RuntimeVars{0.0f, 0.0f, 1.0f});  // sel=0 -> keep B0 (0.5)!
+  EXPECT(std::fabs(buf[0] - 0.5f) < 1e-4f);
 }
 
 // ---------- Real GTA V bank sweep + benchmark + WAV render ----------

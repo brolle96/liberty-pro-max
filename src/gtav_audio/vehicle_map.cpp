@@ -370,7 +370,8 @@ void VehicleAudioMap::Load(const std::filesystem::path& mods_root) {
     rel_store_.LoadFromModsRoot(mods_root_);
   }
   const auto json_path = mods_root_ / "vehicle_map.json";
-  if (std::filesystem::exists(json_path)) {
+  std::error_code ec;
+  if (std::filesystem::exists(json_path, ec)) {
     LoadJsonOverrides(json_path);
   }
   ApplyRelMetadata();

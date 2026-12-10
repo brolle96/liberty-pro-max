@@ -110,11 +110,15 @@ bool GranularEngineVoice::AttachBank(std::shared_ptr<const AwcBank> bank,
     }
   }
 
+  const float min_lo = min_hz * 0.80f;
+  const float min_hi = std::max(min_lo, max_hz * 0.60f);
   clock0_min_hz_ = (tuning_.clock0_min_hz > 0.0f)
-                       ? std::clamp(tuning_.clock0_min_hz, min_hz * 0.80f, max_hz * 0.60f)
+                       ? std::clamp(tuning_.clock0_min_hz, min_lo, min_hi)
                        : min_hz;
+  const float max_lo = clock0_min_hz_ + 8.0f;
+  const float max_hi = std::max(max_lo, max_hz * 1.18f);
   clock0_max_hz_ = (tuning_.clock0_max_hz > 0.0f)
-                       ? std::clamp(tuning_.clock0_max_hz, clock0_min_hz_ + 8.0f, max_hz * 1.18f)
+                       ? std::clamp(tuning_.clock0_max_hz, max_lo, max_hi)
                        : max_hz;
   if (clock0_max_hz_ <= clock0_min_hz_ + 1.0f) clock0_max_hz_ = clock0_min_hz_ + 30.0f;
 
@@ -148,7 +152,8 @@ void GranularEngineVoice::Reset() {
   smoothed_rpm_ = 0.0f;
   smoothed_load_ = 0.0f;
   smoothed_gain_ = 0.0f;
-  prev_rpm_for_deriv_ = 0.0f;
+  prev_smoothed_rpm_ = 0.0f;
+  smoothed_rpm_deriv_ = 0.0f;
   wobble_elapsed_ = 10.0f;
   last_shift_seq_ = 0;
 
@@ -318,18 +323,23 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
   const float time_scale = std::clamp(ctrl.time_scale, 0.15f, 1.0f);
   const float doppler = std::clamp(ctrl.doppler_ratio, 0.70f, 1.40f);
 
-  const float rpm_deriv = (block_dt > 1e-5f) ? ((target_rpm - prev_rpm_for_deriv_) / block_dt) : 0.0f;
-  prev_rpm_for_deriv_ = target_rpm;
-  const bool steady_rpm = std::fabs(rpm_deriv) < 0.15f;
+  // Compute RPM derivative from smoothed_rpm_ and low-pass filter (~55 ms tau) so 60 Hz
+  // telemetry updates never alias into 0/0/3x spikes across 187.5 Hz audio blocks!
+  const float raw_deriv = (block_dt > 1e-5f) ? ((smoothed_rpm_ - prev_smoothed_rpm_) / block_dt) : 0.0f;
+  prev_smoothed_rpm_ = smoothed_rpm_;
+  const float deriv_alpha = 1.0f - std::exp(-block_dt / 0.055f);
+  smoothed_rpm_deriv_ += (raw_deriv - smoothed_rpm_deriv_) * deriv_alpha;
+  const bool steady_rpm = std::fabs(smoothed_rpm_deriv_) < 0.15f;
 
   // Physical load synthesis: responsive attack, smooth lift-off release.
-  const float load_target = std::clamp(target_throttle * 0.90f + std::max(0.0f, rpm_deriv) * 0.25f,
+  const float load_target = std::clamp(target_throttle * 0.90f + std::max(0.0f, smoothed_rpm_deriv_) * 0.25f,
                                        0.0f, 1.0f);
 
   const float rpm_alpha = 1.0f - std::exp(-inv_rate / 0.022f);
   const float load_tau = (load_target > smoothed_load_) ? 0.040f : 0.120f;
   const float load_alpha = 1.0f - std::exp(-inv_rate / load_tau);
   const float gain_alpha = 1.0f - std::exp(-inv_rate / 0.025f);
+  const float rev_cut_alpha = 1.0f - std::exp(-inv_rate / 0.004f);
 
   const bool has_decel_eng = (active_channel_mask_ & (1u << kChEngineDecel)) != 0;
   const bool has_decel_exh = (active_channel_mask_ & (1u << kChExhaustDecel)) != 0;
@@ -364,9 +374,8 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
       wobble_elapsed_ += inv_rate;
     }
 
-    // Smooth fuel-cut envelope (4 ms attack/release) for punchy rev-limiter bounce without clicks.
+    // Smooth fuel-cut envelope (4 ms attack/release, coefficient hoisted outside loop).
     const float rev_cut_target = (ctrl.rev_limiter_active && rev_limit_cutting_) ? 1.0f : 0.0f;
-    const float rev_cut_alpha = 1.0f - std::exp(-inv_rate / 0.004f);
     rev_cut_env_ += (rev_cut_target - rev_cut_env_) * rev_cut_alpha;
 
     const float rev_pitch_mult = 1.0f - rev_cut_env_ * tuning_.rev_limiter_pitch_drop;

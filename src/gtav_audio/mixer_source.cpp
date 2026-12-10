@@ -87,6 +87,10 @@ std::filesystem::path DefaultModsRoot() {
   return {};
 }
 
+inline float SafeFinite(float v, float fallback = 0.0f) {
+  return std::isfinite(v) ? v : fallback;
+}
+
 inline float SoftLimit(float x) {
   const float ax = std::fabs(x);
   if (ax <= 0.78f) return x;
@@ -113,8 +117,10 @@ struct BankManager {
   std::shared_ptr<const AwcBank> resident_vehicles_bank;
   std::atomic<bool> resident_ready{false};
 
-  // Lock-free 16-slot SPSC ring for Phase B intercepted door events (bank_id << 8 | kind).
+  // MPSC-safe 16-slot ring for Phase B intercepted door events (bank_id << 8 | kind).
+  // door_push_mu serializes multiple guest producers; RT mixer consumer PopDoorEvent is lock-free!
   static constexpr uint32_t kDoorRingMask = 15u;
+  std::mutex door_push_mu;
   std::array<std::atomic<uint32_t>, 16> door_ring{};
   std::atomic<uint32_t> door_write{0};
   std::atomic<uint32_t> door_read{0};
@@ -124,7 +130,8 @@ struct BankManager {
   std::vector<LoadRequest> pending;
   bool stop = false;
   std::thread worker;
-  bool started = false;
+  std::atomic<bool> started{false};
+  std::atomic<bool> shutting_down{false};
 
   std::atomic<bool> voice_attached{false};
   std::mutex attach_mu;
@@ -164,7 +171,8 @@ struct BankManager {
 
     auto bank = std::make_shared<AwcBank>();
     const auto loose_path = mods_root / rel_path;
-    if (std::filesystem::exists(loose_path) && LoadAwcFromFile(loose_path, *bank)) {
+    std::error_code ec;
+    if (std::filesystem::exists(loose_path, ec) && LoadAwcFromFile(loose_path, *bank)) {
       path_cache[rel_path] = bank;
       return bank;
     }
@@ -315,8 +323,11 @@ class GranularEngineSource final : public recomp::audio::Source {
     const float player_rpm = (player_playable && active_profile_)
                                  ? VehicleAudioMap::NormalizeRevs(snap.player.raw_revs, *active_profile_)
                                  : 0.0f;
-    const float player_thr = player_playable ? std::clamp(snap.player.raw_throttle, 0.0f, 1.0f) : 0.0f;
-    const bool player_revlim = player_playable && (player_rpm >= 0.96f) && (snap.player.gas_pedal > 0.50f);
+    const float player_thr = player_playable
+                                 ? std::clamp(SafeFinite(snap.player.raw_throttle, 0.0f), 0.0f, 1.0f)
+                                 : 0.0f;
+    const bool player_revlim = player_playable && (player_rpm >= 0.96f) &&
+                               (SafeFinite(snap.player.gas_pedal, 0.0f) > 0.50f);
 
     // Dual 3D emitter spatialization for player car (hood + tailpipe with cones & 5.1 VBAP!).
     const DualEmitterSpatial player_spat =
@@ -374,19 +385,28 @@ class GranularEngineSource final : public recomp::audio::Source {
         }
       }
     }
-    // Second pass: assign newly entered AI vehicles to free/faded-out slots.
+    // Second pass: assign newly entered AI vehicles to completely faded-out slots first,
+    // or else the unmatched slot with lowest fade_gain (preserving smooth 50 ms fade-outs!).
     for (uint32_t a = 0; a < snap_ai_count; ++a) {
       if (ai_to_slot[a] >= 0) continue;
+      int best_slot = -1;
+      float lowest_fade = 2.0f;
       for (size_t s = 0; s < kMaxAiVoices; ++s) {
-        if (!slot_matched[s]) {
-          ai_to_slot[a] = int(s);
-          slot_matched[s] = true;
-          ai_slots_[s].handle = snap.ai[a].vehicle_handle;
-          ai_slots_[s].bank_id = -1;
-          ai_slots_[s].fade_gain = 0.0f;
-          ai_slots_[s].smoother.Reset();
-          break;
+        if (slot_matched[s]) continue;
+        if (ai_slots_[s].fade_gain < lowest_fade) {
+          lowest_fade = ai_slots_[s].fade_gain;
+          best_slot = int(s);
+          if (lowest_fade <= 1e-4f) break;
         }
+      }
+      if (best_slot >= 0) {
+        const size_t s = size_t(best_slot);
+        ai_to_slot[a] = best_slot;
+        slot_matched[s] = true;
+        ai_slots_[s].handle = snap.ai[a].vehicle_handle;
+        ai_slots_[s].bank_id = -1;
+        ai_slots_[s].fade_gain = 0.0f;
+        ai_slots_[s].smoother.Reset();
       }
     }
     // Prepare active AI voice parameters once per Read() call.
@@ -422,7 +442,7 @@ class GranularEngineSource final : public recomp::audio::Source {
       slot.present = true;
       slot.ctrl = GranularControlInput{};
       slot.ctrl.rpm_norm = VehicleAudioMap::NormalizeRevs(av.raw_revs, *prof);
-      slot.ctrl.throttle = std::clamp(av.raw_throttle, 0.0f, 1.0f);
+      slot.ctrl.throttle = std::clamp(SafeFinite(av.raw_throttle, 0.0f), 0.0f, 1.0f);
       slot.ctrl.time_scale = snap.world.time_scale;
       slot.ctrl.doppler_ratio = slot.spatial.doppler_ratio;
       // Extra -6 dB trim on idling AI cars so distant stoplight traffic never drones over player!
@@ -527,12 +547,14 @@ class GranularEngineSource final : public recomp::audio::Source {
         }
       }
 
-      // Render Tier 2 non-engine vehicle SFX (real GTA V doors via Phase B intercept,
-      // suspension, jump land, handbrake, indicator clicks, wet spray, brake squeal).
-      if (sfx_attached_ && Tier2SfxEnabled() && global_active) {
+      // Always drain intercepted Phase B door events (ignoring clock_stale so exit door slams
+      // while walking on foot never drop or delay; discard cleanly if menu/load/cutscene active).
+      const bool allow_sfx_output = sfx_attached_ && Tier2SfxEnabled() && !snap.world.ShouldMuteGlobal();
+      {
         int16_t d_bank = -1;
         uint8_t d_kind = 0;
         while (PopDoorEvent(d_bank, d_kind)) {
+          if (!allow_sfx_output) continue;
           const auto* d_prof = g_mgr.map.GetProfile(d_bank);
           if (d_prof) {
             sfx_.TriggerDoorEvent(&d_prof->tier2_sfx, d_kind,
@@ -540,10 +562,23 @@ class GranularEngineSource final : public recomp::audio::Source {
                                   static_cast<uint32_t>(rate_));
           }
         }
+      }
+
+      // Render Tier 2 non-engine vehicle SFX (real GTA V doors, suspension, jump land,
+      // handbrake, indicator clicks, wet spray, brake squeal).
+      // Pass an empty player telemetry when clock_stale or when riding a non-ground vehicle
+      // (heli/boat/plane/train) so continuous tire spray/brake squeal never drone while active
+      // door one-shots finish cleanly!
+      if (allow_sfx_output) {
         std::fill_n(sfx_l, chunk, 0.0f);
         std::fill_n(sfx_r, chunk, 0.0f);
-        const auto* sfx_refs = active_profile_ ? &active_profile_->tier2_sfx : nullptr;
-        sfx_.RenderAdd(snap.player, snap.world, sfx_refs,
+        const bool ground_player_live = !clock_stale && snap.player.valid && (want_id >= 0);
+        const VehicleTelemetry empty_veh{};
+        const VehicleTelemetry& sfx_veh = ground_player_live ? snap.player : empty_veh;
+        const VehicleAudioProfile* sfx_prof =
+            ground_player_live ? g_mgr.map.GetProfile(want_id) : nullptr;
+        const auto* sfx_refs = sfx_prof ? &sfx_prof->tier2_sfx : nullptr;
+        sfx_.RenderAdd(sfx_veh, snap.world, sfx_refs,
                        snap.world.sfx_gain * kMasterCalibrationGain,
                        static_cast<uint32_t>(rate_), sfx_l, sfx_r, size_t(chunk), false);
         for (int i = 0; i < chunk; ++i) {
@@ -631,9 +666,12 @@ class GranularEngineSource final : public recomp::audio::Source {
 }  // namespace
 
 void MixerBridgeInit() {
-  if (g_mgr.started) return;
-  g_mgr.started = true;
-  g_mgr.stop = false;
+  if (g_mgr.started.exchange(true, std::memory_order_acq_rel)) return;
+  g_mgr.shutting_down.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(g_mgr.queue_mu);
+    g_mgr.stop = false;
+  }
   for (auto& st : g_mgr.state) st.store(kBankUnloaded, std::memory_order_relaxed);
   for (auto& st : g_mgr.npc_state) st.store(kBankUnloaded, std::memory_order_relaxed);
   g_mgr.mods_root = DefaultModsRoot();
@@ -646,12 +684,19 @@ void MixerBridgeInit() {
 }
 
 void EnsureMixerAttached() {
-  if (g_mgr.voice_attached.load(std::memory_order_acquire)) return;
+  if (g_mgr.shutting_down.load(std::memory_order_acquire) ||
+      g_mgr.voice_attached.load(std::memory_order_acquire)) {
+    return;
+  }
   recomp::audio::Mixer& m = recomp::audio::GetMixer();
   if (m.rate() <= 0) return;
 
   std::lock_guard<std::mutex> lk(g_mgr.attach_mu);
-  if (g_mgr.voice_attached.load(std::memory_order_relaxed)) return;
+  if (g_mgr.shutting_down.load(std::memory_order_acquire) ||
+      g_mgr.voice_attached.load(std::memory_order_relaxed) ||
+      !g_mgr.started.load(std::memory_order_acquire)) {
+    return;
+  }
 
   const int rate = m.rate();
   const int ch = m.channels();
@@ -675,7 +720,10 @@ void EnsureMixerAttached() {
 }
 
 void MixerBridgeShutdown() {
-  if (g_mgr.voice_attached.exchange(false, std::memory_order_acq_rel)) {
+  // Set shutting_down FIRST and lock attach_mu unconditionally so EnsureMixerAttached
+  // can never race or re-attach a voice during/after teardown!
+  g_mgr.shutting_down.store(true, std::memory_order_release);
+  {
     std::lock_guard<std::mutex> lk(g_mgr.attach_mu);
     if (g_mgr.voice) {
       recomp::audio::Mixer& m = recomp::audio::GetMixer();
@@ -685,12 +733,14 @@ void MixerBridgeShutdown() {
       }
       g_mgr.voice.reset();
     }
+    g_mgr.voice_attached.store(false, std::memory_order_release);
   }
 
-  if (g_mgr.started) {
+  if (g_mgr.started.exchange(false, std::memory_order_acq_rel)) {
     {
       std::lock_guard<std::mutex> lk(g_mgr.queue_mu);
       g_mgr.stop = true;
+      g_mgr.pending.clear();
     }
     g_mgr.queue_cv.notify_all();
     if (g_mgr.worker.joinable()) g_mgr.worker.join();
@@ -704,7 +754,6 @@ void MixerBridgeShutdown() {
     g_mgr.resident_ready.store(false, std::memory_order_relaxed);
     g_mgr.dlc_archives.clear();
     g_mgr.path_cache.clear();
-    g_mgr.started = false;
   }
 }
 
@@ -713,7 +762,11 @@ int16_t ResolveMappedBankId(const char* model_name_upper, uint32_t vehicle_type)
 }
 
 void RequestBankAsync(int16_t bank_id) {
-  if (!g_mgr.started || bank_id < 0 || size_t(bank_id) >= kMaxBanks) return;
+  if (!g_mgr.started.load(std::memory_order_acquire) ||
+      g_mgr.shutting_down.load(std::memory_order_acquire) ||
+      bank_id < 0 || size_t(bank_id) >= kMaxBanks) {
+    return;
+  }
   uint8_t expected = kBankUnloaded;
   if (!g_mgr.state[size_t(bank_id)].compare_exchange_strong(
           expected, kBankLoading, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -721,13 +774,18 @@ void RequestBankAsync(int16_t bank_id) {
   }
   {
     std::lock_guard<std::mutex> lk(g_mgr.queue_mu);
+    if (g_mgr.stop) return;
     g_mgr.pending.push_back({bank_id, false});
   }
   g_mgr.queue_cv.notify_one();
 }
 
 void RequestNpcBankAsync(int16_t bank_id) {
-  if (!g_mgr.started || bank_id < 0 || size_t(bank_id) >= kMaxBanks) return;
+  if (!g_mgr.started.load(std::memory_order_acquire) ||
+      g_mgr.shutting_down.load(std::memory_order_acquire) ||
+      bank_id < 0 || size_t(bank_id) >= kMaxBanks) {
+    return;
+  }
   uint8_t expected = kBankUnloaded;
   if (!g_mgr.npc_state[size_t(bank_id)].compare_exchange_strong(
           expected, kBankLoading, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -735,6 +793,7 @@ void RequestNpcBankAsync(int16_t bank_id) {
   }
   {
     std::lock_guard<std::mutex> lk(g_mgr.queue_mu);
+    if (g_mgr.stop) return;
     g_mgr.pending.push_back({bank_id, true});
   }
   g_mgr.queue_cv.notify_one();
@@ -755,7 +814,8 @@ bool IsResidentBankReady() {
 }
 
 void PushDoorEvent(int16_t bank_id, uint8_t kind) {
-  if (bank_id < 0) return;
+  if (bank_id < 0 || g_mgr.shutting_down.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lk(g_mgr.door_push_mu);
   const uint32_t w = g_mgr.door_write.load(std::memory_order_relaxed);
   const uint32_t r = g_mgr.door_read.load(std::memory_order_acquire);
   if ((w - r) >= 16u) return;  // ring full

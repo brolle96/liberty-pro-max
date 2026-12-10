@@ -167,6 +167,8 @@ bool Rpf7Archive::ParseRegion(uint64_t base_offset, uint64_t region_size,
   }
 
   if (!raw[0].is_dir) return false;
+  std::vector<uint8_t> visited(entry_count, 0);
+  visited[0] = 1;
   std::vector<uint32_t> stack = {0};
   raw[0].full_path = prefix;
 
@@ -180,7 +182,10 @@ bool Rpf7Archive::ParseRegion(uint64_t base_offset, uint64_t region_size,
       if (!ch.is_dir && !ch.is_bin) continue;
       ch.full_path = dir.full_path.empty() ? ch.name : (dir.full_path + "/" + ch.name);
       if (ch.is_dir) {
-        stack.push_back(c);
+        if (!visited[c]) {
+          visited[c] = 1;
+          stack.push_back(c);
+        }
         continue;
       }
 

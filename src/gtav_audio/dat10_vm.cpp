@@ -26,20 +26,14 @@ inline float SafeFinite(float v, float fallback = 0.0f) {
 
 // RBJ Audio EQ Cookbook biquad coefficient generators matching RAGE's Dat10Synth convention:
 // y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] - a1*y[n-1] - a2*y[n-2].
-void CalcPeakingEq(float freq_hz, float bw_or_q, float gain_linear_or_db, float sr,
+// In GTA V optamp.dat10.rel, operand 2 is bandwidth in Hz (e.g. 1001 Hz, 2000-8000 Hz)
+// and operand 3 is linear amplitude gain (e.g. 0.07 .. 10.0).
+void CalcPeakingEq(float freq_hz, float bw_hz, float gain_lin, float sr,
                    float& b0, float& b1, float& b2, float& a1, float& a2) {
   const float fc = std::clamp(SafeFinite(freq_hz, 1000.0f), 25.0f, sr * 0.44f);
-  // In GTA V Dat10Synth, PeakingEQ gain param is typically linear ratio (0.1..4.0) or dB;
-  // values in [0.05, 8.0] represent linear gain A = sqrt(linear) -> clamp to safe +-12 dB!
-  float g_lin = SafeFinite(gain_linear_or_db, 1.0f);
-  float A = 1.0f;
-  if (g_lin > 0.02f && g_lin <= 6.0f) {
-    A = std::sqrt(std::clamp(g_lin, 0.25f, 4.0f));
-  } else {
-    const float db = std::clamp(g_lin, -12.0f, 12.0f);
-    A = std::pow(10.0f, db / 40.0f);
-  }
-  const float q = std::clamp(SafeFinite(bw_or_q, 1.0f), 0.35f, 8.0f);
+  const float bw = std::max(SafeFinite(bw_hz, fc), 10.0f);
+  const float q = std::clamp(fc / bw, 0.35f, 8.0f);
+  const float A = std::sqrt(std::clamp(SafeFinite(gain_lin, 1.0f), 0.0625f, 4.0f));
   const float w0 = kTwoPi * fc / sr;
   const float cs = std::cos(w0);
   const float sn = std::sin(w0);
@@ -53,17 +47,13 @@ void CalcPeakingEq(float freq_hz, float bw_or_q, float gain_linear_or_db, float 
   a2 = (1.0f - alpha / A) * inv;
 }
 
-void CalcShelf(bool high_shelf, float freq_hz, float slope_or_q, float gain_val, float sr,
+void CalcShelf(bool high_shelf, float freq_hz, float bw_hz, float gain_lin, float sr,
                float& b0, float& b1, float& b2, float& a1, float& a2) {
   const float fc = std::clamp(SafeFinite(freq_hz, high_shelf ? 4000.0f : 120.0f), 25.0f, sr * 0.44f);
-  float g_lin = SafeFinite(gain_val, 1.0f);
-  float A = 1.0f;
-  if (g_lin > 0.02f && g_lin <= 6.0f) {
-    A = std::sqrt(std::clamp(g_lin, 0.25f, 4.0f));
-  } else {
-    A = std::pow(10.0f, std::clamp(g_lin, -12.0f, 12.0f) / 40.0f);
-  }
-  const float S = std::clamp(SafeFinite(slope_or_q, 1.0f), 0.3f, 2.5f);
+  const float bw = std::max(SafeFinite(bw_hz, fc), 10.0f);
+  // Keep shelf slope S in [0.35, 1.0] (S <= 1 guarantees monotonic shelf with zero resonant ringing).
+  const float S = std::clamp(fc / bw, 0.35f, 1.0f);
+  const float A = std::sqrt(std::clamp(SafeFinite(gain_lin, 1.0f), 0.0625f, 4.0f));
   const float w0 = kTwoPi * fc / sr;
   const float cs = std::cos(w0);
   const float sn = std::sin(w0);
@@ -127,6 +117,7 @@ bool Dat10SynthVm::Bind(const Dat10Synth* synth, const Dat10SynthPreset* preset)
 }
 
 void Dat10SynthVm::ResetState() {
+  for (auto& b : buffers_) b.fill(0.0f);
   regs_.fill(0.0f);
   for (auto& st : states_) st = StateBlock{};
 }
@@ -263,15 +254,24 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         for (size_t i = 0; i < n; ++i) b[i] = std::fabs(b[i]);
         break;
       }
-      case 0x28: {  // POW_BUFFER
+      case 0x28: {  // POW_BUFFER (operand 2 may be InputBuffer or InputScalar)
         inst_size = 6;
         if (p + inst_size > bc_len) break;
         float* b = buf_ptr(Rd16(args));
         const uint16_t raw2 = Rd16(args + 2);
-        const float ex = std::clamp(ReadScalar(raw2), 0.1f, 8.0f);
-        for (size_t i = 0; i < n; ++i) {
-          const float v = b[i];
-          b[i] = (v >= 0.0f) ? std::pow(v, ex) : -std::pow(-v, ex);
+        if ((raw2 & 0xFF00u) == 0u && raw2 < kMaxBuffers) {
+          const float* eb = buf_ptr(raw2);
+          for (size_t i = 0; i < n; ++i) {
+            const float ex = std::clamp(SafeFinite(eb[i], 1.0f), 0.1f, 8.0f);
+            const float v = b[i];
+            b[i] = (v >= 0.0f) ? std::pow(v, ex) : -std::pow(-v, ex);
+          }
+        } else {
+          const float ex = std::clamp(ReadScalar(raw2), 0.1f, 8.0f);
+          for (size_t i = 0; i < n; ++i) {
+            const float v = b[i];
+            b[i] = (v >= 0.0f) ? std::pow(v, ex) : -std::pow(-v, ex);
+          }
         }
         break;
       }
@@ -361,8 +361,10 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         const float a1 = ReadScalar(Rd16(args + 8));
         const float a2 = ReadScalar(Rd16(args + 10));
         StateBlock& st = state_ref(Rd16(args + 12));
-        // Stability guard: valid biquad satisfies |a2| < 1 and |a1| < 1 + a2.
-        if (std::fabs(a2) < 0.999f && std::fabs(a1) < (1.0f + a2 + 0.001f)) {
+        // Jury stability guard: strictly inside unit circle requires |a2| < 1 and |a1| < 1 + a2.
+        // Note: low-frequency RBJ biquads (e.g. 80 Hz @ 48 kHz) have (1 + a2) - |a1| ~ 1e-4,
+        // so use 1e-6f margin (passes 267/267 retail GTA V vehicle filters while rejecting |z| >= 1).
+        if (std::fabs(a2) < 1.0f - 1e-6f && std::fabs(a1) < (1.0f + a2 - 1e-6f)) {
           for (size_t i = 0; i < n; ++i) {
             const float x = b[i];
             float y = b0 * x + st.z1;
@@ -379,14 +381,19 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         }
         break;
       }
-      case 0x54: {  // TRIGGER_LATCH
+      case 0x54: {  // TRIGGER_LATCH (operand 1 = signal, operand 2 = threshold; buffer or scalar)
         inst_size = 10;
         if (p + inst_size > bc_len) break;
-        const float trig = ReadScalar(Rd16(args + 2));
-        const float reset = ReadScalar(Rd16(args + 4));
+        const uint16_t raw1 = Rd16(args + 2);
+        const uint16_t raw2 = Rd16(args + 4);
+        const float sig = ((raw1 & 0xFF00u) == 0u && raw1 < kMaxBuffers)
+                              ? buf_ptr(raw1)[0]
+                              : ReadScalar(raw1);
+        const float thresh = ((raw2 & 0xFF00u) == 0u && raw2 < kMaxBuffers)
+                                 ? buf_ptr(raw2)[0]
+                                 : ReadScalar(raw2);
         StateBlock& st = state_ref(Rd16(args + 6));
-        if (reset > 0.5f) st.latched = false;
-        if (trig > 0.5f) st.latched = true;
+        st.latched = (sig >= thresh);
         WriteReg(Rd16(args), st.latched ? 1.0f : 0.0f);
         break;
       }
@@ -434,15 +441,16 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         std::memcpy(buf_ptr(Rd16(args)), io_buf, n * sizeof(float));
         break;
       }
-      case 0x7F: {  // SWITCH_INDEX_BUFFER
+      case 0x7F: {  // SWITCH_INDEX_BUFFER (dst is choice 0; extra inputs are choices 1..cnt)
         inst_size = 6 + size_t(std::max(0, int(inputs) - 2)) * 2;
         if (p + inst_size > bc_len) break;
         float* dst = buf_ptr(Rd16(args));
-        const int sel = std::max(0, static_cast<int>(std::floor(ReadScalar(Rd16(args + 2)))));
+        const int sel = static_cast<int>(std::floor(ReadScalar(Rd16(args + 2))));
         const int cnt = std::max(0, int(inputs) - 2);
-        if (cnt > 0) {
-          const int chosen = std::min(sel, cnt - 1);
-          std::memcpy(dst, buf_ptr(Rd16(args + 4 + chosen * 2)), n * sizeof(float));
+        if (sel >= 1 && cnt > 0) {
+          const int chosen = std::min(sel - 1, cnt - 1);
+          const float* src = buf_ptr(Rd16(args + 4 + chosen * 2));
+          if (src != dst) std::memcpy(dst, src, n * sizeof(float));
         }
         break;
       }

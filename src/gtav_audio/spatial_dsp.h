@@ -26,8 +26,8 @@ struct Vbap51Gains {
 struct DualEmitterSpatial {
   Vbap51Gains engine_pan{};
   Vbap51Gains exhaust_pan{};
-  float engine_gain = 1.0f;   // distance * cone attenuation
-  float exhaust_gain = 1.0f;  // distance * cone attenuation
+  float engine_gain = 0.0f;   // distance * cone attenuation (0 when !audible)
+  float exhaust_gain = 0.0f;  // distance * cone attenuation (0 when !audible)
   float distance = 0.0f;
   float doppler_ratio = 1.0f;
   bool audible = false;
@@ -110,6 +110,10 @@ class TunnelReverbFdn {
   std::array<size_t, kLines> idx_{};
   std::array<float, kLines> damp_lp_{};
   float smoothed_wet_ = 0.0f;
+  float cached_sr_ = 0.0f;
+  float wet_alpha_ = 0.0f;
+  float damp_a_ = 0.0f;
+  bool active_tail_ = false;
 };
 
 }  // namespace gtav_audio
