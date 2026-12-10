@@ -427,7 +427,7 @@ void GranularEngineVoice::Render(const GranularControlInput& ctrl, uint32_t outp
     const float g_decel = std::sqrt(1.0f - eff_load);
 
     const float rpm_idle_t = 1.0f - std::clamp(smoothed_rpm_ / 0.16f, 0.0f, 1.0f);
-    const float thr_idle_t = 1.0f - std::clamp(target_throttle / 0.12f, 0.0f, 1.0f);
+    const float thr_idle_t = 1.0f - std::clamp(smoothed_load_ / 0.16f, 0.0f, 1.0f);
     const float idle_blend = rpm_idle_t * thr_idle_t;
     const float rev_blend = std::sqrt(std::clamp(1.0f - idle_blend, 0.0f, 1.0f));
     const float idle_gain = std::sqrt(std::clamp(idle_blend, 0.0f, 1.0f));

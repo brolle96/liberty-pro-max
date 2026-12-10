@@ -683,20 +683,18 @@ void MixerBridgeInit() {
   }
 }
 
-void EnsureMixerAttached() {
-  if (g_mgr.shutting_down.load(std::memory_order_acquire) ||
-      g_mgr.voice_attached.load(std::memory_order_acquire)) {
-    return;
-  }
+bool EnsureMixerAttached() {
+  if (g_mgr.shutting_down.load(std::memory_order_acquire)) return false;
+  if (g_mgr.voice_attached.load(std::memory_order_acquire)) return true;
   recomp::audio::Mixer& m = recomp::audio::GetMixer();
-  if (m.rate() <= 0) return;
+  if (m.rate() <= 0) return false;
 
   std::lock_guard<std::mutex> lk(g_mgr.attach_mu);
   if (g_mgr.shutting_down.load(std::memory_order_acquire) ||
-      g_mgr.voice_attached.load(std::memory_order_relaxed) ||
       !g_mgr.started.load(std::memory_order_acquire)) {
-    return;
+    return false;
   }
+  if (g_mgr.voice_attached.load(std::memory_order_relaxed)) return true;
 
   const int rate = m.rate();
   const int ch = m.channels();
@@ -717,6 +715,7 @@ void EnsureMixerAttached() {
   g_mgr.voice_attached.store(true, std::memory_order_release);
   std::fprintf(stderr, "gtav_audio: attached GranularEngineSource (%d ch @ %d Hz, player + %zu AI + FDN reverb)\n",
                (ch >= recomp::audio::kBedChannels) ? 6 : 2, rate, kMaxAiVoices);
+  return true;
 }
 
 void MixerBridgeShutdown() {

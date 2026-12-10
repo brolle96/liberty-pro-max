@@ -748,6 +748,7 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
 
 void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity) {
   if (!g_state.active.load(std::memory_order_acquire) || !audio_entity) return;
+  EnsureMixerAttached();
 
   const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
   const uint32_t ped = PlayerPed();
@@ -773,7 +774,7 @@ void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity) {
 
 bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bone, bool is_soft) {
   if (!g_state.active.load(std::memory_order_acquire) || !Tier2SfxEnabled() ||
-      !audio_entity || !IsResidentBankReady()) {
+      !audio_entity || !IsResidentBankReady() || !EnsureMixerAttached()) {
     return false;
   }
   const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);

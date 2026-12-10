@@ -15,7 +15,8 @@ void MixerBridgeInit();
 void MixerBridgeShutdown();
 
 // Lazily attach persistent 5.1/stereo voice once DirectSound opens GetMixer() (rate > 0).
-void EnsureMixerAttached();
+// Returns true once attached and ready to output audio.
+bool EnsureMixerAttached();
 
 // Resolve vehicle model + type to a mapped bank_id (>= 0) or -1.
 int16_t ResolveMappedBankId(const char* model_name_upper, uint32_t vehicle_type);

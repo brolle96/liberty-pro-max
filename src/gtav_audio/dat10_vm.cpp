@@ -181,7 +181,8 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         if (p + inst_size > bc_len) break;
         const float* src = buf_ptr(Rd16(args));
         for (int o = 0; o < int(outputs) - 1; ++o) {
-          std::memcpy(buf_ptr(Rd16(args + 2 + o * 2)), src, n * sizeof(float));
+          float* dst = buf_ptr(Rd16(args + 2 + o * 2));
+          if (dst != src) std::memcpy(dst, src, n * sizeof(float));
         }
         break;
       }
