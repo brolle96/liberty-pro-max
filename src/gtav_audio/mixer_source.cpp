@@ -491,8 +491,8 @@ class GranularEngineSource final : public recomp::audio::Source {
       const float prof_open = std::max(active_profile_->openness, active_profile_->interior_openness);
       const float eff_open = std::clamp(prof_open + 0.55f * snap.player.cabin_openness, 0.0f, 1.0f);
       float fc = 2600.0f + eff_open * 15000.0f;
-      if (snap.player.cabin_lpf_hz > fc && snap.player.cabin_lpf_hz < 23900.0f) {
-        fc = std::max(fc, snap.player.cabin_lpf_hz);
+      if (snap.player.cabin_lpf_hz >= 400.0f && snap.player.cabin_lpf_hz > fc) {
+        fc = std::min(snap.player.cabin_lpf_hz, 24000.0f);
       }
       cabin_lpf_.SetCutoff(fc, float(rate_));
     } else {

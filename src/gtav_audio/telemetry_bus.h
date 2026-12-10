@@ -67,7 +67,7 @@ struct VehicleTelemetry {
   float stock_engine_db = 0.0f;     // pre-mute audVehicleVariables +0x54
   float stock_exhaust_db = 0.0f;    // pre-mute audVehicleVariables +0x58
   float cabin_openness = 1.0f;      // 0 = closed cabin, 1 = open exterior/bike/convertible
-  float cabin_lpf_hz = 24000.0f;    // GTA IV audVehicleAudioEntity +0xAEC computed cabin LPF cutoff
+  float cabin_lpf_hz = 0.0f;        // GTA IV audVehicleAudioEntity +0xAEC uint32 Hz (0 = unset, 24000 = open)
   float max_skid_intensity = 0.0f;  // max CVehicleWheel::m_fTrackIntensity (+0x130)
   float susp_compression = 0.0f;    // max wheel physics-step compression delta (CWheel +0x070 - +0x074)
 

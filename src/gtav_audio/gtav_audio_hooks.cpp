@@ -97,9 +97,8 @@ constexpr uint32_t kWheelFlags = 0x164u;
 
 // Verified audVehicleAudioEntity / audVehicleVariables / audEnvironment offsets (1.0.8.0).
 constexpr uint32_t kAudEntVehicle = 0x0820u;
-constexpr uint32_t kAudEntCabinLpfHz = 0x0AECu;   // computed cabin filter cutoff (00835A30.inc:617)
-constexpr uint32_t kAudEnvReverbWet = 0x174Cu;    // audEnvironment scalar reverb wetness (007B3BD0)
-constexpr uint32_t kAudEnvReverbRooms = 0x1754u;  // 4-room small/med/large/huge sends (007B3C00)
+constexpr uint32_t kAudEntCabinLpfHz = 0x0AECu;   // uint32 Hz (0..24000, 0x00835E6E)
+constexpr uint32_t kAudEnvReverbRooms = 0x1754u;  // 4-room small/med/large/huge sends (007B3AE3 / 007B3C00)
 constexpr uint32_t kVarsGear = 0x0004u;
 constexpr uint32_t kVarsRawRevs = 0x0008u;
 constexpr uint32_t kVarsRawThrottle = 0x000Cu;
@@ -240,16 +239,13 @@ WorldAudioState ReadWorldState() {
   w.cutscene_active = Rd32(kCutsceneState) != 0;
   w.interior_scene = Rd8(kInteriorScene) != 0;
   w.interior_fade = std::clamp(SafeFinite(RdF32(kInteriorFade), 0.0f), 0.0f, 1.0f);
-  // Read GTA IV's real acoustic environment wetness (audEnvironment +0x174C & 4-room sends +0x1754..+0x1760)
-  // so tunnel reverb ONLY engages in actual tunnels/underpasses/garages, never open-air CAudioZones!
-  const float env_wet = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbWet), 0.0f), 0.0f, 1.0f);
+  // Read GTA IV's 4-room acoustic reverb sends (audEnvironment +0x1754..+0x1760, initialized to 0.0f
+  // outdoors at 0x007B3AE3; NOTE: +0x174C is city built-up factor = 0.5f outdoors, NOT reverb wetness!).
   const float r0 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x00u), 0.0f), 0.0f, 1.0f);
   const float r1 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x04u), 0.0f), 0.0f, 1.0f);
   const float r2 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x08u), 0.0f), 0.0f, 1.0f);
   const float r3 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x0Cu), 0.0f), 0.0f, 1.0f);
-  // Large/huge rooms (r2/r3 = tunnels, bridges, garages) drive strong reverb; tiny ambient bleed ignored.
-  const float room_wet = std::clamp(r1 * 0.45f + r2 * 0.85f + r3 * 1.0f + r0 * 0.25f, 0.0f, 1.0f);
-  w.env_reverb_wet = std::max(env_wet, room_wet);
+  w.env_reverb_wet = std::clamp(r0 * 0.25f + r1 * 0.45f + r2 * 0.85f + r3 * 1.0f, 0.0f, 1.0f);
   w.active_audio_zone_boxes = int32_t(Rd32(kAudioZoneActiveBoxes));
   return w;
 }
@@ -624,8 +620,8 @@ void PublishPlayerSnapshot(const ::recomp::Ctx& c, uint32_t veh, uint32_t vars_p
   if (veh) {
     dst.player = ReadVehicle(veh, vars_ptr, true, world.clock_ms, muted, stock_engine_db, stock_exhaust_db);
     if (audio_entity) {
-      const float lpf = SafeFinite(RdF32(audio_entity + kAudEntCabinLpfHz), 24000.0f);
-      if (lpf >= 400.0f && lpf <= 24000.0f) dst.player.cabin_lpf_hz = lpf;
+      const uint32_t lpf_hz = Rd32(audio_entity + kAudEntCabinLpfHz);
+      if (lpf_hz >= 400u && lpf_hz <= 24000u) dst.player.cabin_lpf_hz = float(lpf_hz);
     }
   } else {
     g_state.last_player_veh = 0;
