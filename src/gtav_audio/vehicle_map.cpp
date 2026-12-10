@@ -164,21 +164,21 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   // Sports & Tuners
   reg("SULTANRS", "sultan", "sportscar_2_eur_5cyl.awc", true, true, false, 0.5f);
   reg("SULTAN", "sultan", "sports_saloon_3_pj_6cyl.awc", true, true, false, 0.0f);
-  reg("FELTZER", "feltzer2", "sportscar_7_eur_v8.awc", false, true, false, 0.0f);
+  reg("FELTZER", "feltzer2", "sportscar_7_eur_v8.awc", true, true, false, 0.0f);
   reg("SENTINEL", "sentinel", "sportscar_5_eur_6_cyl.awc", false, true, false, 0.0f);
   reg("FUTO", "futo", "sportscar_3_eur_4_cyl.awc", true, true, false, 0.0f);
-  reg("BLISTA", "blista", "hatchback_2_eur_4cyl.awc", false, false, false, -0.5f);
+  reg("BLISTA", "blista2", "sportscar_1_eur_4cyl.awc", false, false, false, -0.5f);
   reg("URANUS", "penumbra", "sportscar_1_eur_4cyl.awc", true, true, false, 0.0f);
   reg("F620", "f620", "supercar_9_eur_v8.awc", false, true, false, 0.0f);
   reg("SCHAFTER2", "schafter2", "sportscar_8_eur_v6.awc", true, true, false, 0.0f);
   reg("SCHAFTER3", "schafter2", "sportscar_7_eur_v8.awc", false, true, false, 0.0f);
-  reg("SUPERD", "superd", "saloon_7_us_v8.awc", false, false, false, 0.0f);
-  reg("SUPERD2", "superd", "saloon_7_us_v8.awc", false, false, false, 0.0f);
+  reg("SUPERD", "superd", "saloon_7_us_v8.awc", true, false, false, 0.0f);
+  reg("SUPERD2", "superd", "saloon_7_us_v8.awc", true, false, false, 0.0f);
   reg("SERRANO", "serrano", "suv_1_eur_v6.awc", false, false, false, -0.5f);
 
   // Muscle Cars
-  reg("DUKES", "dominator", "musclecar_1_us_v8.awc", false, true, false, 0.5f);
-  reg("STALLION", "gauntlet", "musclecar_1_us_v8.awc", false, true, false, 0.5f);
+  reg("DUKES", "dukes", "muscle_car_2_us_v8.awc", false, true, false, 0.5f);
+  reg("STALLION", "stalion", "musclecar_4_us_v8.awc", false, true, false, 0.5f);
   reg("SABREGT", "sabregt", "muscle_car_2_us_v8.awc", true, true, false, 0.5f);
   reg("SABRE", "sabregt", "muscle_car_2_us_v8.awc", false, true, false, 0.0f);
   reg("SABRE2", "buccaneer", "musclecar_4_us_v8.awc", false, true, false, 0.0f);
@@ -188,7 +188,7 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("BUCCANEER", "buccaneer", "musclecar_4_us_v8.awc", false, false, false, 0.0f);
   reg("BUCCNEER", "buccaneer", "musclecar_4_us_v8.awc", false, false, false, 0.0f);
   reg("FACTION", "sabregt", "muscle_car_2_us_v8.awc", true, false, false, 0.0f);
-  reg("TAMPA", "dominator", "musclecar_1_us_v8.awc", false, true, false, 0.0f);
+  reg("TAMPA", "tampa", "muscle_car_2_us_v8.awc", false, true, false, 0.0f);
   reg("MANANA", "manana", "musclecar_4_us_v8.awc", false, false, false, -0.5f);
   reg("PEYOTE", "peyote", "musclecar_4_us_v8.awc", false, false, false, -0.5f);
   reg("VIRGO", "buccaneer", "musclecar_4_us_v8.awc", false, false, false, -0.5f);
@@ -200,13 +200,13 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("POLICE2", "police2", "saloon_7_us_v8.awc", false, false, false, -0.5f);
   reg("POLICE3", "police3", "musclecar_3_us_v8.awc", false, true, false, 0.0f);
   reg("POLICE4", "police4", "saloon_7_us_v8.awc", false, false, false, -0.5f);
-  reg("POLICEB", "policeb", "1000cc_racebike_1.awc", false, true, false, 0.0f);
+  reg("POLICEB", "policeb", "chopper_1.awc", false, true, false, 0.0f);
   reg("FBI", "fbi", "musclecar_3_us_v8.awc", false, true, false, 0.0f);
   reg("NOOSE", "police", "saloon_6_us_v8.awc", false, false, false, -0.5f);
   reg("POLPATRIOT", "fbi2", "suv_2_us_v8.awc", false, false, false, -0.5f);
   reg("POLPAT", "fbi2", "suv_2_us_v8.awc", false, false, false, -0.5f);
-  reg("TAXI", "taxi", "saloon_6_us_v8.awc", false, false, false, -1.0f);
-  reg("TAXI2", "taxi", "saloon_6_us_v8.awc", false, false, false, -1.0f);
+  reg("TAXI", "stanier", "saloon_7_us_v8.awc", false, false, false, -1.0f);
+  reg("TAXI2", "stanier", "saloon_7_us_v8.awc", false, false, false, -1.0f);
   reg("CABBY", "minivan", "van_1_eur_4cyl.awc", false, false, false, -1.0f);
   reg("ROM", "washington", "saloon_6_us_v8.awc", false, false, false, -0.5f);
   reg("ALBANY", "washington", "saloon_6_us_v8.awc", false, false, false, -0.5f);
@@ -217,7 +217,7 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("CHAV", "premier", "saloon_1_eur_4cyl.awc", false, false, false, -1.0f);
   reg("COGNOSCENTI", "cogcabrio", "saloon_8_eur_flat_6.awc", false, false, false, -0.5f);
   reg("COGNONTI", "cogcabrio", "saloon_8_eur_flat_6.awc", false, false, false, -0.5f);
-  reg("DF8", "oracle", "sports_saloon_3_pj_6cyl.awc", false, false, false, -0.5f);
+  reg("DF8", "oracle2", "supercar_5_jp_v6.awc", false, false, false, -0.5f);
   reg("DILETTANTE", "dilettante", "saloon_3_jp_v6_hybrid.awc", false, false, false, -1.5f);
   reg("DILANTE", "dilettante", "saloon_3_jp_v6_hybrid.awc", false, false, false, -1.5f);
   reg("EMPEROR", "emperor", "saloon_6_us_v8.awc", false, false, false, -1.0f);
@@ -233,8 +233,8 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("INTRUD", "intruder", "saloon_2_eur_v6.awc", false, false, false, -1.0f);
   reg("LOKUS", "intruder", "saloon_2_eur_v6.awc", false, false, false, -1.0f);
   reg("MARBELLA", "emperor", "saloon_6_us_v8.awc", false, false, false, -1.0f);
-  reg("MERIT", "premier", "saloon_6_us_v8.awc", false, false, false, -1.0f);
-  reg("ORACLE", "oracle", "sports_saloon_3_pj_6cyl.awc", false, false, false, -0.5f);
+  reg("MERIT", "stanier", "saloon_7_us_v8.awc", false, false, false, -1.0f);
+  reg("ORACLE", "oracle2", "supercar_5_jp_v6.awc", false, false, false, -0.5f);
   reg("PEREN", "ingot", "saloon_4_eur_4cyl.awc", false, false, false, -1.0f);
   reg("PEREN2", "ingot", "saloon_4_eur_4cyl.awc", false, false, false, -1.0f);
   reg("PINNACLE", "intruder", "saloon_2_eur_v6.awc", false, false, false, -1.0f);
@@ -254,6 +254,7 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
 
   // SUVs, Pickups, Vans & Trucks
   reg("CAVCADE", "cavalcade", "suv_2_us_v8.awc", false, false, false, -0.5f);
+  reg("CAVALCADE", "cavalcade", "suv_2_us_v8.awc", false, false, false, -0.5f);
   reg("FXT", "cavalcade2", "suv_2_us_v8.awc", false, false, false, -0.5f);
   reg("HUNTLEY", "baller", "suv_4_us_v8.awc", false, false, false, -0.5f);
   reg("HUNT", "baller", "suv_4_us_v8.awc", false, false, false, -0.5f);
@@ -261,7 +262,7 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("LANSTALK", "landstalker", "suv_5_us_v8.awc", false, false, false, -0.5f);
   reg("PATRIOT", "patriot", "suv_2_us_v8.awc", false, false, false, -0.5f);
   reg("RANCHER", "rancherxl", "suv_4_us_v8.awc", false, false, false, -0.5f);
-  reg("REBLA", "rocoto", "suv_1_eur_v6.awc", false, false, false, -0.5f);
+  reg("REBLA", "baller", "suv_5_us_v8.awc", false, false, false, -0.5f);
   reg("HABANERO", "habanero", "suv_3_us_v6.awc", false, false, false, -1.0f);
   reg("HABANRO", "habanero", "suv_3_us_v6.awc", false, false, false, -1.0f);
   reg("BOBCAT", "bobcatxl", "suv_4_us_v8.awc", false, false, false, -0.5f);
@@ -276,7 +277,8 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("SPEEDO", "speedo", "van_1_eur_4cyl.awc", false, false, false, -1.0f);
   reg("AMBULANCE", "ambulance", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
   reg("AMBULAN", "ambulance", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
-  reg("BOXVLE", "boxville", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
+  reg("BOXVLE", "boxville", "camper_van.awc", false, false, false, -1.0f);
+  reg("BOXVILLE", "boxville", "camper_van.awc", false, false, false, -1.0f);
   reg("STOCKADE", "stockade", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
   reg("STOCK", "stockade", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
   reg("NSTOCK", "stockade", "truck_medium_us_6cyl.awc", false, false, false, -1.0f);
@@ -288,17 +290,18 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("PHANTOM", "phantom", "truck_large_1_us_v12.awc", true, false, false, -1.0f);
   reg("FLATBED", "flatbed", "truck_large_1_us_v12.awc", false, false, false, -1.0f);
   reg("FIRETRUK", "firetruk", "truck_large_1_us_v12.awc", false, false, false, -1.0f);
+  reg("TRASH", "trash", "truck_large_1_us_v12.awc", false, false, false, -1.0f);
   reg("TRUSH", "trash", "truck_large_1_us_v12.awc", false, false, false, -1.0f);
-  reg("BUS", "bus", "truck_large_1_us_v12.awc", false, false, false, -1.0f);
+  reg("BUS", "bus", "truck_large_1_us_v12.awc", false, false, true, -1.0f);
 
   // Motorcycles (type == 1)
-  reg("NRG900", "bati", "1000cc_racebike_1.awc", false, true, false, 0.0f);
-  reg("BATI", "bati", "1000cc_racebike_1.awc", false, true, false, 0.0f);
-  reg("BATI2", "bati2", "1000cc_racebike_2.awc", false, true, false, 0.0f);
+  reg("NRG900", "double", "1000cc_racebike_2.awc", false, true, false, 0.0f);
+  reg("BATI", "bati", "v_twin_2.awc", false, true, false, 0.0f);
+  reg("BATI2", "bati2", "v_twin_2.awc", false, true, false, 0.0f);
   reg("DOUBLE", "double", "1000cc_racebike_2.awc", false, true, false, 0.0f);
-  reg("HAKUCHOU", "bati", "1000cc_racebike_1.awc", false, true, false, 0.0f);
+  reg("HAKUCHOU", "double", "1000cc_racebike_2.awc", false, true, false, 0.0f);
   reg("PCJ", "pcj", "600cc_racebike.awc", false, true, false, 0.0f);
-  reg("AKUMA", "akuma", "600cc_racebike.awc", false, true, false, 0.0f);
+  reg("AKUMA", "akuma", "1000cc_racebike_2.awc", false, true, false, 0.0f);
   reg("VADER", "vader", "600cc_racebike.awc", false, true, false, 0.0f);
   reg("SANCHEZ", "sanchez", "sanchez.awc", false, true, false, 0.0f);
   reg("ZOMBIEB", "hexer", "chopper_1.awc", false, true, false, 0.0f);
@@ -312,7 +315,7 @@ void VehicleAudioMap::LoadBuiltInDefaults() {
   reg("LYCAN", "bagger", "v_twin_2.awc", false, true, false, 0.0f);
   reg("NIGHTBLADE", "bagger", "v_twin_2.awc", false, true, false, 0.0f);
   reg("WOLFSBANE", "hexer", "chopper_3.awc", false, true, false, 0.0f);
-  reg("FAGGIO", "faggio2", "v_twin_500cc_chopper.awc", false, false, false, -1.5f);
+  reg("FAGGIO", "faggio2", "sanchez.awc", false, false, false, -2.5f);
 
   // Class fallback defaults.
   VehicleAudioProfile def_car;
@@ -337,26 +340,30 @@ void VehicleAudioMap::ApplyRelMetadata() {
     ResolvedCarAudio resolved;
     if (!rel_store_.ResolveCarAudio(p.dat151_name, resolved)) continue;
 
-    if (!p.awc_explicit_override && !resolved.player_awc_rel_path.empty()) {
-      p.awc_rel_path = resolved.player_awc_rel_path;
+    if (resolved.has_granular_engine) {
+      if (!p.awc_explicit_override && !resolved.player_awc_rel_path.empty()) {
+        p.awc_rel_path = resolved.player_awc_rel_path;
+      }
+      if (!resolved.npc_awc_rel_path.empty()) {
+        p.npc_awc_rel_path = resolved.npc_awc_rel_path;
+      }
+      p.tuning = resolved.tuning;
+      p.npc_tuning = resolved.npc_tuning;
+      p.has_rel_tuning = true;
+      p.has_overrun_pops = p.has_overrun_pops || resolved.has_overrun_pops;
+      p.volume_db = std::clamp(resolved.master_volume_db, -6.0f, 3.0f);
+      p.engine_max_cone_db = resolved.engine_max_cone_db;
+      p.exhaust_max_cone_db = resolved.exhaust_max_cone_db;
+      p.engine_synth_def = resolved.engine_synth_def;
+      p.engine_synth_preset = resolved.engine_synth_preset;
+      p.exhaust_synth_def = resolved.exhaust_synth_def;
+      p.exhaust_synth_preset = resolved.exhaust_synth_preset;
     }
-    if (!resolved.npc_awc_rel_path.empty()) {
-      p.npc_awc_rel_path = resolved.npc_awc_rel_path;
-    }
-    p.tuning = resolved.tuning;
-    p.has_rel_tuning = true;
-    p.has_overrun_pops = p.has_overrun_pops || resolved.has_overrun_pops;
-    p.volume_db = std::clamp(p.volume_db + resolved.master_volume_db * 0.5f, -6.0f, 3.0f);
-    p.engine_max_cone_db = resolved.engine_max_cone_db;
-    p.exhaust_max_cone_db = resolved.exhaust_max_cone_db;
+    p.has_turbo = p.has_turbo || resolved.has_turbo;
     p.openness = resolved.openness;
     p.interior_openness = resolved.interior_openness;
     p.max_rolloff_player = resolved.max_rolloff_player;
     p.max_rolloff_npc = resolved.max_rolloff_npc;
-    p.engine_synth_def = resolved.engine_synth_def;
-    p.engine_synth_preset = resolved.engine_synth_preset;
-    p.exhaust_synth_def = resolved.exhaust_synth_def;
-    p.exhaust_synth_preset = resolved.exhaust_synth_preset;
     p.tier2_sfx = std::move(resolved.tier2_sfx);
     ++rel_bound_count_;
   }

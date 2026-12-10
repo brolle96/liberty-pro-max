@@ -113,15 +113,25 @@ struct BankManager {
   std::array<std::shared_ptr<const AwcBank>, kMaxBanks> npc_banks{};
   std::array<std::atomic<uint8_t>, kMaxBanks> npc_state{};
 
-  // Shared Tier 2 resident/vehicles.awc bank (loaded once asynchronously on worker startup).
+  // Shared Tier 2 resident/vehicles.awc + resident/collision.awc banks (loaded async on worker startup).
   std::shared_ptr<const AwcBank> resident_vehicles_bank;
+  std::shared_ptr<const AwcBank> resident_collision_bank;
   std::atomic<bool> resident_ready{false};
+  std::atomic<bool> collision_ready{false};
 
-  // MPSC-safe 16-slot ring for Phase B intercepted door events (bank_id << 8 | kind).
+  struct DoorEvent {
+    int16_t bank_id = -1;
+    uint8_t kind = 0;
+    uint8_t door_slot = 0;
+    float pan = -0.25f;
+    float dist_atten = 1.0f;
+  };
+
+  // MPSC-safe 16-slot ring for Phase B intercepted door events.
   // door_push_mu serializes multiple guest producers; RT mixer consumer PopDoorEvent is lock-free!
   static constexpr uint32_t kDoorRingMask = 15u;
   std::mutex door_push_mu;
-  std::array<std::atomic<uint32_t>, 16> door_ring{};
+  std::array<DoorEvent, 16> door_ring{};
   std::atomic<uint32_t> door_write{0};
   std::atomic<uint32_t> door_read{0};
 
@@ -192,7 +202,7 @@ struct BankManager {
 
   void WorkerLoop() {
     MountDlcRpfs();
-    // Preload Tier 2 resident/vehicles.awc asynchronously so doors/suspension/handbrake/clicks are ready!
+    // Preload Tier 2 resident/vehicles.awc + resident/collision.awc asynchronously!
     if (Tier2SfxEnabled()) {
       auto res = LoadByRelPath("banks/resident/vehicles.awc");
       if (res) {
@@ -201,6 +211,15 @@ struct BankManager {
         if (TelemetryLogEnabled()) {
           std::fprintf(stderr, "gtav_audio: loaded Tier 2 resident/vehicles.awc (%zu streams)\n",
                        resident_vehicles_bank->streams.size());
+        }
+      }
+      auto col = LoadByRelPath("banks/resident/collision.awc");
+      if (col) {
+        resident_collision_bank = std::move(col);
+        collision_ready.store(true, std::memory_order_release);
+        if (TelemetryLogEnabled()) {
+          std::fprintf(stderr, "gtav_audio: loaded Tier 2 resident/collision.awc (%zu streams)\n",
+                       resident_collision_bank->streams.size());
         }
       }
     }
@@ -276,10 +295,14 @@ class GranularEngineSource final : public recomp::audio::Source {
     const bool clock_stale = (stale_frames_ > uint32_t(rate_ / 5));
     const bool global_active = !snap.world.ShouldMuteGlobal() && !clock_stale;
 
-    // 1. Switch player bank wait-free when ready (and bind Tier 2 resident/vehicles.awc once ready).
+    // 1. Switch player bank wait-free when ready (and bind Tier 2 resident banks once ready).
     if (!sfx_attached_ && Tier2SfxEnabled() && g_mgr.resident_ready.load(std::memory_order_acquire)) {
       sfx_.AttachResidentBank(g_mgr.resident_vehicles_bank);
       sfx_attached_ = true;
+    }
+    if (!col_attached_ && sfx_attached_ && g_mgr.collision_ready.load(std::memory_order_acquire)) {
+      sfx_.AttachCollisionBank(g_mgr.resident_collision_bank);
+      col_attached_ = true;
     }
 
     const int16_t want_id = snap.player.valid ? snap.player.bank_id : -1;
@@ -327,7 +350,7 @@ class GranularEngineSource final : public recomp::audio::Source {
                                  ? std::clamp(SafeFinite(snap.player.raw_throttle, 0.0f), 0.0f, 1.0f)
                                  : 0.0f;
     const bool player_revlim = player_playable && (player_rpm >= 0.96f) &&
-                               (SafeFinite(snap.player.gas_pedal, 0.0f) > 0.50f);
+                               (std::fabs(SafeFinite(snap.player.gas_pedal, 0.0f)) > 0.50f);
 
     // Dual 3D emitter spatialization for player car (hood + tailpipe with cones & 5.1 VBAP!).
     const DualEmitterSpatial player_spat =
@@ -338,9 +361,12 @@ class GranularEngineSource final : public recomp::audio::Source {
                                         active_profile_->max_rolloff_player, false)
             : DualEmitterSpatial{};
 
+    const float player_prox = std::clamp(1.0f - player_spat.distance / 20.0f, 0.0f, 1.0f);
+
     GranularControlInput g_ctrl;
     g_ctrl.rpm_norm = player_rpm;
     g_ctrl.throttle = player_thr;
+    g_ctrl.proximity = player_prox;
     g_ctrl.time_scale = snap.world.time_scale;
     g_ctrl.doppler_ratio = 1.0f;
     g_ctrl.master_gain = player_master;
@@ -409,8 +435,9 @@ class GranularEngineSource final : public recomp::audio::Source {
         ai_slots_[s].smoother.Reset();
       }
     }
-    // Prepare active AI voice parameters once per Read() call.
-    const float ai_wot_duck = (player_playable && player_thr > 0.7f) ? 0.76f : 1.0f;
+    // Prepare active AI voice parameters once per Read() call (smooth WOT ducking & idle trim).
+    const float ai_wot_duck =
+        player_playable ? (1.0f - 0.22f * std::clamp((player_thr - 0.45f) / 0.45f, 0.0f, 1.0f)) : 1.0f;
     for (size_t s = 0; s < kMaxAiVoices; ++s) {
       ai_slots_[s].present = false;
     }
@@ -426,7 +453,8 @@ class GranularEngineSource final : public recomp::audio::Source {
       const VehicleAudioProfile* prof = g_mgr.map.GetProfile(bid);
       if (!prof) continue;
       if (slot.bank_id != bid) {
-        if (slot.voice.AttachBank(g_mgr.npc_banks[size_t(bid)], prof->tuning)) {
+        // Bind NPC-specific Dat54 clocks & channel gains (fixes -15.1 st pitch error on 35/76 cars!).
+        if (slot.voice.AttachBank(g_mgr.npc_banks[size_t(bid)], prof->npc_tuning)) {
           slot.bank_id = bid;
           slot.profile = prof;
         } else {
@@ -443,23 +471,29 @@ class GranularEngineSource final : public recomp::audio::Source {
       slot.ctrl = GranularControlInput{};
       slot.ctrl.rpm_norm = VehicleAudioMap::NormalizeRevs(av.raw_revs, *prof);
       slot.ctrl.throttle = std::clamp(SafeFinite(av.raw_throttle, 0.0f), 0.0f, 1.0f);
+      slot.ctrl.proximity = std::clamp(1.0f - slot.spatial.distance / 20.0f, 0.0f, 1.0f);
       slot.ctrl.time_scale = snap.world.time_scale;
       slot.ctrl.doppler_ratio = slot.spatial.doppler_ratio;
-      // Extra -6 dB trim on idling AI cars so distant stoplight traffic never drones over player!
-      const float ai_idle_trim = (slot.ctrl.rpm_norm < 0.14f && slot.ctrl.throttle < 0.08f) ? 0.50f : 1.0f;
+      // Smooth idle trim (-5 dB at standstill idle, fading smoothly out by 22% RPM / 15% throttle).
+      const float idle_frac = (1.0f - std::clamp(slot.ctrl.rpm_norm / 0.22f, 0.0f, 1.0f)) *
+                              (1.0f - std::clamp(slot.ctrl.throttle / 0.15f, 0.0f, 1.0f));
+      const float ai_idle_trim = 1.0f - 0.44f * idle_frac;
       slot.ctrl.master_gain = snap.world.sfx_gain * kAiCalibrationGain * ai_wot_duck * ai_idle_trim *
                               std::pow(10.0f, prof->volume_db / 20.0f);
       slot.ctrl.engine_on = av.engine_on;
     }
 
-    // 3. Dynamic cabin low-pass cutoff (bonnet/interior cam muffles exterior AI & rear exhaust).
+    // 3. Dynamic cabin low-pass cutoff (respects open-top convertibles, broken windows & open doors!).
     const bool bonnet = snap.listener.bonnet_cam;
     const bool player_is_bike =
         snap.player.valid && (snap.player.vehicle_type == static_cast<uint32_t>(VehicleType::Bike));
     if (bonnet && snap.player.valid && !player_is_bike && active_profile_) {
-      const float eff_open = std::clamp(
-          active_profile_->interior_openness + 0.45f * snap.player.cabin_openness, 0.0f, 1.0f);
-      const float fc = 2400.0f + eff_open * 11600.0f;
+      const float prof_open = std::max(active_profile_->openness, active_profile_->interior_openness);
+      const float eff_open = std::clamp(prof_open + 0.55f * snap.player.cabin_openness, 0.0f, 1.0f);
+      float fc = 2600.0f + eff_open * 15000.0f;
+      if (snap.player.cabin_lpf_hz > fc && snap.player.cabin_lpf_hz < 23900.0f) {
+        fc = std::max(fc, snap.player.cabin_lpf_hz);
+      }
       cabin_lpf_.SetCutoff(fc, float(rate_));
     } else {
       cabin_lpf_.SetCutoff(24000.0f, float(rate_));  // bypass
@@ -481,8 +515,16 @@ class GranularEngineSource final : public recomp::audio::Source {
     float ai_exh[kChunk];
     float sfx_l[kChunk];
     float sfx_r[kChunk];
+    float int_l[kChunk];
+    float int_r[kChunk];
     float bed_chunk[kChunk][recomp::audio::kBedChannels];
     float rev_send[kChunk];
+
+    // Exterior Tier 2 SFX camera distance attenuation (closer in chase/bonnet, quieter when camera is far).
+    const float ext_sfx_dist_atten =
+        (snap.player.valid && snap.listener.valid)
+            ? std::clamp(1.0f / (1.0f + std::max(0.0f, player_spat.distance - 4.5f) * 0.12f), 0.30f, 1.0f)
+            : 1.0f;
 
     int done = 0;
     while (done < n) {
@@ -490,6 +532,8 @@ class GranularEngineSource final : public recomp::audio::Source {
       for (int i = 0; i < chunk; ++i) {
         for (int c = 0; c < recomp::audio::kBedChannels; ++c) bed_chunk[i][c] = 0.0f;
         rev_send[i] = 0.0f;
+        int_l[i] = 0.0f;
+        int_r[i] = 0.0f;
       }
 
       // Render Player Vehicle with Dat10Synth submix VM + real GTA V BOV/pop waves + smoothed 5.1 pan!
@@ -507,11 +551,12 @@ class GranularEngineSource final : public recomp::audio::Source {
         if (sfx_attached_) {
           sfx_.RenderExhaustPopsAdd(p_exh, size_t(chunk));
         }
-        if (Dat10SubmixEnabled() && player_playable) {
+        // Keep Dat10Synth active while engine OR trailing pops are audible (zero fade-out tonal jump!).
+        if (Dat10SubmixEnabled() && (player_playable || sfx_.ActiveVoiceCount() > 0u)) {
           Dat10RuntimeVars d10v;
           d10v.rpm = player_rpm;
           d10v.throttle = player_thr;
-          d10v.proximity = std::clamp(1.0f - player_spat.distance / 20.0f, 0.0f, 1.0f);
+          d10v.proximity = player_prox;
           if (engine_dat10_.IsBound()) engine_dat10_.ProcessBlock(p_eng, size_t(chunk), float(rate_), d10v);
           if (exhaust_dat10_.IsBound()) exhaust_dat10_.ProcessBlock(p_exh, size_t(chunk), float(rate_), d10v);
         }
@@ -523,10 +568,8 @@ class GranularEngineSource final : public recomp::audio::Source {
             player_spat, eng_cam_gain, exh_cam_gain, float(rate_), 0.014f);
         for (int i = 0; i < chunk; ++i) {
           player_smoother_.StepAndAdd(p_alpha, p_eng[i], p_exh[i], bed_chunk[i]);
-          rev_send[i] += player_spat.audible
-                             ? (p_exh[i] * exh_cam_gain * player_spat.exhaust_gain * 0.85f +
-                                p_eng[i] * eng_cam_gain * player_spat.engine_gain * 0.30f)
-                             : 0.0f;
+          rev_send[i] += p_exh[i] * player_smoother_.SmoothedExhaustGain() * 0.85f +
+                         p_eng[i] * player_smoother_.SmoothedEngineGain() * 0.30f;
         }
       }
 
@@ -553,8 +596,8 @@ class GranularEngineSource final : public recomp::audio::Source {
           const float e = ai_eng[i] * fg;
           const float x = ai_exh[i] * fg;
           slot.smoother.StepAndAdd(ai_alpha, e, x, bed_chunk[i]);
-          rev_send[i] += (x * slot.spatial.exhaust_gain * 0.65f +
-                          e * slot.spatial.engine_gain * 0.20f);
+          rev_send[i] += x * slot.smoother.SmoothedExhaustGain() * 0.65f +
+                         e * slot.smoother.SmoothedEngineGain() * 0.20f;
         }
       }
 
@@ -564,22 +607,23 @@ class GranularEngineSource final : public recomp::audio::Source {
       {
         int16_t d_bank = -1;
         uint8_t d_kind = 0;
-        while (PopDoorEvent(d_bank, d_kind)) {
+        float d_pan = -0.25f;
+        float d_atten = 1.0f;
+        uint8_t d_slot = 0;
+        while (PopDoorEvent(d_bank, d_kind, d_pan, d_atten, d_slot)) {
           if (!allow_sfx_output) continue;
           const auto* d_prof = g_mgr.map.GetProfile(d_bank);
           if (d_prof) {
             sfx_.TriggerDoorEvent(&d_prof->tier2_sfx, d_kind,
-                                  snap.world.sfx_gain * kMasterCalibrationGain,
-                                  static_cast<uint32_t>(rate_));
+                                  snap.world.sfx_gain * kMasterCalibrationGain * d_atten,
+                                  static_cast<uint32_t>(rate_), d_pan, d_slot);
           }
         }
       }
 
-      // Render Tier 2 non-engine vehicle SFX (real GTA V doors, suspension, jump land,
-      // handbrake, indicator clicks, wet spray, brake squeal).
-      // Pass an empty player telemetry when clock_stale or when riding a non-ground vehicle
-      // (heli/boat/plane/train) so continuous tire spray/brake squeal never drone while active
-      // door one-shots finish cleanly!
+      // Render Tier 2 non-engine vehicle SFX split cleanly into exterior (doors, susp, jump_land,
+      // wet_spray, real looping brake_squeal -> distance-attenuated + cabin LPF + FDN tunnel reverb!)
+      // and interior cabin (indicators, handbrake -> added AFTER cabin LPF, zero tunnel reverb!).
       if (allow_sfx_output) {
         std::fill_n(sfx_l, chunk, 0.0f);
         std::fill_n(sfx_r, chunk, 0.0f);
@@ -591,16 +635,20 @@ class GranularEngineSource final : public recomp::audio::Source {
         const auto* sfx_refs = sfx_prof ? &sfx_prof->tier2_sfx : nullptr;
         sfx_.RenderAdd(sfx_veh, snap.world, sfx_refs,
                        snap.world.sfx_gain * kMasterCalibrationGain,
-                       static_cast<uint32_t>(rate_), sfx_l, sfx_r, size_t(chunk), false);
+                       static_cast<uint32_t>(rate_), sfx_l, sfx_r, size_t(chunk), false,
+                       int_l, int_r);
         for (int i = 0; i < chunk; ++i) {
-          bed_chunk[i][recomp::audio::kFL] += sfx_l[i] * 0.85f;
-          bed_chunk[i][recomp::audio::kFR] += sfx_r[i] * 0.85f;
-          bed_chunk[i][recomp::audio::kBL] += sfx_l[i] * 0.35f;
-          bed_chunk[i][recomp::audio::kBR] += sfx_r[i] * 0.35f;
+          const float el = sfx_l[i] * ext_sfx_dist_atten;
+          const float er = sfx_r[i] * ext_sfx_dist_atten;
+          bed_chunk[i][recomp::audio::kFL] += el * 0.85f;
+          bed_chunk[i][recomp::audio::kFR] += er * 0.85f;
+          bed_chunk[i][recomp::audio::kBL] += el * 0.35f;
+          bed_chunk[i][recomp::audio::kBR] += er * 0.35f;
+          rev_send[i] += 0.35f * (el + er);
         }
       }
 
-      // Post-mix: Cabin LPF + Shared 8-line FDN Tunnel Reverb + LFE tap + Soft Limit + Fold.
+      // Post-mix: Cabin LPF (exterior only) + FDN Tunnel Reverb + Interior Cabin SFX + LFE + Linked SoftLimit.
       for (int i = 0; i < chunk; ++i) {
         float& fl = bed_chunk[i][recomp::audio::kFL];
         float& fr = bed_chunk[i][recomp::audio::kFR];
@@ -617,15 +665,27 @@ class GranularEngineSource final : public recomp::audio::Source {
         bl += rbl;
         br += rbr;
 
-        const float mono_low = 0.25f * (fl + fr + bl + br);
-        lfe_lp_state_ += lfe_alpha * (mono_low - lfe_lp_state_);
-        bed_chunk[i][recomp::audio::kLFE] = SoftLimit(lfe_lp_state_ * 0.25f);
+        // Interior cabin sounds (indicator clicks, handbrake ratchet) bypass exterior cabin LPF & tunnel reverb!
+        fl += int_l[i] * 0.85f;
+        fr += int_r[i] * 0.85f;
 
-        fl = SoftLimit(fl);
-        fr = SoftLimit(fr);
-        fc = SoftLimit(fc);
-        bl = SoftLimit(bl);
-        br = SoftLimit(br);
+        // Include center channel (kFC) in LFE tap and trim to 0.11 so Core Audio headphone +10 dB LFE
+        // adds clean sub-bass weight without +5 dB mud!
+        const float mono_low = 0.20f * (fl + fr + fc + bl + br);
+        lfe_lp_state_ += lfe_alpha * (mono_low - lfe_lp_state_);
+        bed_chunk[i][recomp::audio::kLFE] = SoftLimit(lfe_lp_state_ * 0.11f);
+
+        // Linked peak-preserving 5.1 SoftLimit: preserves exact stereo/surround image on hot transients!
+        const float peak5 = std::max({std::fabs(fl), std::fabs(fr), std::fabs(fc),
+                                      std::fabs(bl), std::fabs(br)});
+        if (peak5 > 0.78f) {
+          const float scale = SoftLimit(peak5) / peak5;
+          fl *= scale;
+          fr *= scale;
+          fc *= scale;
+          bl *= scale;
+          br *= scale;
+        }
 
         float* dst = out + size_t(done + i) * size_t(channels_);
         if (channels_ >= recomp::audio::kBedChannels) {
@@ -633,8 +693,14 @@ class GranularEngineSource final : public recomp::audio::Source {
         } else {
           float l = 0.0f, r = 0.0f;
           recomp::audio::FoldToStereo(bed_chunk[i], recomp::audio::kBedChannels, &l, &r);
-          dst[0] = SoftLimit(l);
-          dst[1] = SoftLimit(r);
+          const float peak2 = std::max(std::fabs(l), std::fabs(r));
+          if (peak2 > 0.78f) {
+            const float s2 = SoftLimit(peak2) / peak2;
+            l *= s2;
+            r *= s2;
+          }
+          dst[0] = l;
+          dst[1] = r;
         }
       }
       done += chunk;
@@ -668,6 +734,7 @@ class GranularEngineSource final : public recomp::audio::Source {
   TunnelReverbFdn tunnel_reverb_;
   VehicleSfxEngine sfx_;
   bool sfx_attached_ = false;
+  bool col_attached_ = false;
 
   uint32_t last_clock_ms_ = 0;
   uint32_t stale_frames_ = 0;
@@ -761,7 +828,9 @@ void MixerBridgeShutdown() {
       g_mgr.npc_state[i].store(kBankUnloaded, std::memory_order_relaxed);
     }
     g_mgr.resident_vehicles_bank.reset();
+    g_mgr.resident_collision_bank.reset();
     g_mgr.resident_ready.store(false, std::memory_order_relaxed);
+    g_mgr.collision_ready.store(false, std::memory_order_relaxed);
     g_mgr.dlc_archives.clear();
     g_mgr.path_cache.clear();
   }
@@ -823,25 +892,29 @@ bool IsResidentBankReady() {
   return g_mgr.resident_ready.load(std::memory_order_acquire);
 }
 
-void PushDoorEvent(int16_t bank_id, uint8_t kind) {
+void PushDoorEvent(int16_t bank_id, uint8_t kind, float pan, float dist_atten, uint8_t door_slot) {
   if (bank_id < 0 || g_mgr.shutting_down.load(std::memory_order_acquire)) return;
   std::lock_guard<std::mutex> lk(g_mgr.door_push_mu);
   const uint32_t w = g_mgr.door_write.load(std::memory_order_relaxed);
   const uint32_t r = g_mgr.door_read.load(std::memory_order_acquire);
   if ((w - r) >= 16u) return;  // ring full
-  const uint32_t packed = (uint32_t(uint16_t(bank_id)) << 8) | uint32_t(kind);
-  g_mgr.door_ring[w & BankManager::kDoorRingMask].store(packed, std::memory_order_relaxed);
+  g_mgr.door_ring[w & BankManager::kDoorRingMask] =
+      BankManager::DoorEvent{bank_id, kind, door_slot, pan, dist_atten};
   g_mgr.door_write.store(w + 1u, std::memory_order_release);
 }
 
-bool PopDoorEvent(int16_t& bank_id, uint8_t& kind) {
+bool PopDoorEvent(int16_t& bank_id, uint8_t& kind, float& pan, float& dist_atten,
+                  uint8_t& door_slot) {
   const uint32_t r = g_mgr.door_read.load(std::memory_order_relaxed);
   const uint32_t w = g_mgr.door_write.load(std::memory_order_acquire);
   if (r == w) return false;
-  const uint32_t packed = g_mgr.door_ring[r & BankManager::kDoorRingMask].load(std::memory_order_relaxed);
+  const BankManager::DoorEvent ev = g_mgr.door_ring[r & BankManager::kDoorRingMask];
   g_mgr.door_read.store(r + 1u, std::memory_order_release);
-  bank_id = static_cast<int16_t>(packed >> 8);
-  kind = static_cast<uint8_t>(packed & 0xFFu);
+  bank_id = ev.bank_id;
+  kind = ev.kind;
+  pan = ev.pan;
+  dist_atten = ev.dist_atten;
+  door_slot = ev.door_slot;
   return true;
 }
 

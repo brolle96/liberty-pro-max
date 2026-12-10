@@ -77,10 +77,23 @@ NATIVE_AUDIO(00824530)
 NATIVE_AUDIO(008345C0)
 NATIVE_AUDIO(008263F0)
 NATIVE_AUDIO(008289C0)
-NATIVE_AUDIO(00829B10)
 NATIVE_AUDIO(008310F0)
 NATIVE_AUDIO(009B1F90)
 NATIVE_AUDIO(00830560)  // 99% max-open hinge stop (leave native; not a door slam)
+
+// Clean C++ gate for GTA IV jump landing (0x00829B10, ret 0x4 -> esp += 8) so stock GTA IV
+// landing thumps never double-play with GTA V 4-layer jump_land!
+void f_00829B10_lifted(Ctx& c);
+void f_00829B10(Ctx& c) {
+  if (gtav_audio::TryInterceptJumpLandSound(c.ecx)) {
+    c.esp += 8u;
+    return;
+  }
+  if (NativeAudioOn() && native::UseFast(c, 0x00829B10, Native_00829B10_x87))
+    Native_00829B10(c);
+  else
+    f_00829B10_lifted(c);
+}
 
 // Clean C++ gates for GTA IV door open (0x008302A0) and door close/slam (0x008303A0),
 // intercepting 0x008340E0, 0x00A69EC0 physics, and gen_185.cpp ped enter/exit animations

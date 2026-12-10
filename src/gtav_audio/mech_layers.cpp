@@ -50,7 +50,8 @@ void MechLayers::Reset() {
   prev_throttle_ = 0.0f;
   last_shift_seq_ = 0;
   last_gear_ = 1;
-  turbo_phase_ = 0.0;
+  turbo_bp_.Reset();
+  turbo_air_bp_.Reset();
   bov_active_ = false;
   bov_elapsed_ = 0.0f;
   bov_amp_ = 0.0f;
@@ -204,18 +205,24 @@ void MechLayers::RenderAdd(const MechLayerInput& in, uint32_t sample_rate,
     }
   }
 
-  // Subtle turbo whine (kept tasteful so it never sounds like a test oscillator).
-  const float turbo_level = (in.has_turbo && gain > 1e-4f) ? (boost_ * boost_ * 0.035f * gain) : 0.0f;
-  const float turbo_freq = (2800.0f + 4600.0f * boost_) * ts;
+  // Realistic turbocharger impeller air-rush + resonant spool (high-Q bandpass noise —
+  // organic turbine whoosh with zero synthetic test-oscillator sine beep!).
+  const float turbo_level = (in.has_turbo && gain > 1e-4f) ? (boost_ * boost_ * 0.095f * gain) : 0.0f;
+  const float turbo_freq = (2400.0f + 4200.0f * boost_) * ts;
+  if (turbo_level > 1e-5f) {
+    turbo_bp_.SetBandpass(turbo_freq, 14.0f, sr);
+    turbo_air_bp_.SetBandpass(1400.0f + 1600.0f * boost_, 2.2f, sr);
+  }
 
   for (size_t i = 0; i < frames; ++i) {
     float eng_add = 0.0f;
     float exh_add = 0.0f;
 
     if (turbo_level > 1e-5f) {
-      turbo_phase_ += double(kTwoPi * turbo_freq * inv_rate);
-      if (turbo_phase_ > double(kTwoPi)) turbo_phase_ -= double(kTwoPi);
-      eng_add += std::sin(float(turbo_phase_)) * turbo_level;
+      const float wn = RandFloat() * 2.0f - 1.0f;
+      const float whistle = turbo_bp_.Process(wn);
+      const float air = turbo_air_bp_.Process(wn);
+      eng_add += (whistle * 0.72f + air * 0.28f) * turbo_level;
     }
 
     // BOV air-whoosh flutter ("stu-tu-tu" through stable RBJ bandpass).

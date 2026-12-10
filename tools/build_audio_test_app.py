@@ -254,6 +254,7 @@ def stage_sources():
     )
 
     shutil.copy2(os.path.join(kit_src, "launcher_mac.mm"), os.path.join(STAGE_SRC, "launcher_mac.mm"))
+    shutil.copy2(os.path.join(REPO_SRC, "vehicles_misc.cpp"), os.path.join(STAGE_SRC, "vehicles_misc.cpp"))
 
 
 def main():
@@ -347,7 +348,7 @@ def main():
     print(f"Phase B lifted diff: {changed_lifted}/270 lifted units changed (reusing {270 - changed_lifted} cached .o)", flush=True)
 
     # 2. Hooked kit units
-    for bn in ["native_ex7.cpp", "native_ex4.cpp", "high_fps_fixes.cpp", "main.cpp"]:
+    for bn in ["native_ex7.cpp", "native_ex4.cpp", "high_fps_fixes.cpp", "main.cpp", "vehicles_misc.cpp"]:
         src_p = os.path.join(STAGE_SRC, bn)
         obj_p = os.path.join(OBJ_OUT, bn + ".o")
         jobs.append((src_p, make_cpp_args(src_p, obj_p)))

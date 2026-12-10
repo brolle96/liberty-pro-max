@@ -61,9 +61,17 @@ class SpatialSmoother {
   // Advance one sample and add smoothly-panned engine + exhaust samples into bed[6].
   void StepAndAdd(float alpha, float eng_sample, float exh_sample, float bed[6]);
 
+  // Smoothed scalar engine/exhaust gains for click-free FDN reverb sends!
+  float SmoothedEngineGain() const { return cur_eng_gain_; }
+  float SmoothedExhaustGain() const { return cur_exh_gain_; }
+
  private:
   float cur_[10] = {};   // [0..4] = eng (FL,FR,FC,BL,BR), [5..9] = exh (FL,FR,FC,BL,BR)
   float tgt_[10] = {};
+  float cur_eng_gain_ = 0.0f;
+  float tgt_eng_gain_ = 0.0f;
+  float cur_exh_gain_ = 0.0f;
+  float tgt_exh_gain_ = 0.0f;
   bool initialized_ = false;
 };
 

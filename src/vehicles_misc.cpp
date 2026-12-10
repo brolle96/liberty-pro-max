@@ -29,6 +29,7 @@
 //     It is not written to achievements.json.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -943,7 +944,17 @@ void PollEnteredVehicle(Ctx& c) {
   gtaiv::achievements::QueueVehicleToast(VehicleLabel(c, veh));
 }
 
+// Lock-free atomic snapshot of LPM's active player turn-indicator state for gtav_audio cabin relay ticks.
+std::atomic<uint32_t> g_ind_active_veh{0};
+std::atomic<int> g_ind_active_side{0};
+
 }  // namespace
+
+bool IsPlayerTurnIndicatorActive(uint32_t veh_ptr) {
+  return veh_ptr != 0u &&
+         g_ind_active_veh.load(std::memory_order_acquire) == veh_ptr &&
+         g_ind_active_side.load(std::memory_order_acquire) != 0;
+}
 
 void GtaivAchievementVehicleFrame(Ctx& c) { PollEnteredVehicle(c); }
 
@@ -955,7 +966,10 @@ void GtaivAchievementVehicleFrame(Ctx& c) { PollEnteredVehicle(c); }
 // on, as the game lights the AI's turn flags.
 void hook_008FC09A(Ctx& c) {
   c.ecx = (c.ecx & ~0xFFu) | Rd8(c.ebx + kLightFlags);
-  if (!TurnIndicatorsOn()) return;
+  if (!TurnIndicatorsOn()) {
+    g_ind_active_side.store(0, std::memory_order_release);
+    return;
+  }
   int side = 0;
   {
     std::lock_guard<std::mutex> l(g_mu);
@@ -965,6 +979,8 @@ void hook_008FC09A(Ctx& c) {
       Update(c);
     }
     if (g_ind.ptr == c.ebx) side = g_ind.side;
+    g_ind_active_veh.store(g_ind.ptr, std::memory_order_release);
+    g_ind_active_side.store(g_ind.side, std::memory_order_release);
   }
   if (side && (c.eax & 1) && (Rd8(c.ebx + kEngineFlags) & 8)) Wr8(c.esp + (side == 1 ? 0x22 : 0x21), 1);
 }

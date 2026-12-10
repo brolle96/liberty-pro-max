@@ -83,8 +83,9 @@ class MechLayers {
   uint32_t last_shift_seq_ = 0;
   int32_t last_gear_ = 1;
 
-  // Subtle turbo spool whine phase.
-  double turbo_phase_ = 0.0;
+  // Subtle turbo spool impeller air-rush state (resonant bandpass noise — zero sine-wave beeps!).
+  Biquad turbo_bp_{};
+  Biquad turbo_air_bp_{};
 
   // BOV flutter air-whoosh state (stable RBJ biquad bandpass).
   bool bov_active_ = false;

@@ -49,8 +49,10 @@ class Dat10SynthVm {
     // Envelope follower / generator / trigger latch state
     float env = 0.0f;
     float phase = 0.0f;
-    uint8_t stage = 0;  // 0=idle, 1=attack, 2=decay, 3=sustain, 4=release
+    float hold_timer = 0.0f;
+    uint8_t stage = 0;  // 0=idle, 1=attack, 2=hold, 3=decay, 4=sustain, 5=release
     bool latched = false;
+    bool prev_trig = false;
   };
 
   float ReadScalar(uint16_t raw) const;

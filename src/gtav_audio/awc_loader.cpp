@@ -241,7 +241,13 @@ bool LoadAwcFromMemory(const uint8_t* data, size_t size, AwcBank& out,
       const uint32_t pcm_len = static_cast<uint32_t>(st.pcm.size());
       st.grains_rate_ratio = RdF32(data + grains_off + raw_n * 12);
 
-      const size_t complete_n = (raw_n >= 2) ? (raw_n - 1) : raw_n;
+      // Only discard the final 0x5A entry if it is a true end-of-stream sentinel (<= 64 samples left);
+      // 3 player + 21 NPC streams include the final entry as a full valid grain referenced by 0xD9 loops!
+      size_t complete_n = raw_n;
+      if (raw_n >= 2) {
+        const uint32_t last_off = std::min(Rd32(data + grains_off + (raw_n - 1) * 12), pcm_len);
+        if (pcm_len <= last_off + 64u) complete_n = raw_n - 1;
+      }
       st.grains.reserve(complete_n);
       st.grains_by_hz.reserve(complete_n);
 

@@ -66,9 +66,10 @@ struct VehicleTelemetry {
   float engine_health = 1000.0f;    // CVehicle +0x10FC
   float stock_engine_db = 0.0f;     // pre-mute audVehicleVariables +0x54
   float stock_exhaust_db = 0.0f;    // pre-mute audVehicleVariables +0x58
-  float cabin_openness = 1.0f;      // 0 = closed cabin, 1 = open exterior/bike
+  float cabin_openness = 1.0f;      // 0 = closed cabin, 1 = open exterior/bike/convertible
+  float cabin_lpf_hz = 24000.0f;    // GTA IV audVehicleAudioEntity +0xAEC computed cabin LPF cutoff
   float max_skid_intensity = 0.0f;  // max CVehicleWheel::m_fTrackIntensity (+0x130)
-  float susp_compression = 0.0f;    // mean vertical wheel compression/force (+0xF8)
+  float susp_compression = 0.0f;    // max wheel physics-step compression delta (CWheel +0x070 - +0x074)
 
   Vec3 pos = {};
   Vec3 forward = {0.0f, 1.0f, 0.0f};
@@ -93,13 +94,14 @@ struct WorldAudioState {
   float time_scale = 1.0f;          // 0x00F2E090 (clamped)
   float rain_wetness = 0.0f;        // 0x01311D90
   uint32_t sfx_volume = 10;         // 0x010FC11C (0..10; 0x010FC114 is Music/Radio)
-  float sfx_gain = 1.0f;            // (sfx_volume / 10)^2
+  float sfx_gain = 1.0f;            // linear taper matching GTA IV 0x007BB12B (0.0..1.0)
   bool menu_active = false;         // 0x010FC63F
   bool loadscreen_shown = false;    // 0x018CB06C
   bool cutscene_active = false;     // 0x011515D0
   bool interior_scene = false;      // 0x01399789
   float interior_fade = 0.0f;       // 0x00F498E0
-  int32_t active_audio_zone_boxes = 0;  // 0x01359A90
+  float env_reverb_wet = 0.0f;      // audEnvironment (0x010F1EC0) +0x174C / +0x1754..+0x1760 real reverb!
+  int32_t active_audio_zone_boxes = 0;  // 0x01359A90 (diagnostic only — includes open-air zones)
 
   bool ShouldMuteGlobal() const {
     return menu_active || loadscreen_shown || cutscene_active;
@@ -117,10 +119,9 @@ struct AudioSceneSnapshot {
   uint32_t ai_count = 0;
 };
 
-// RAGE SFX slider (0..10) quadratic gain taper.
+// RAGE SFX slider (0..10) linear gain taper matching GTA IV 0x007BB12B (v * (1/11), normalized to 1.0 @ 10).
 inline float ComputeSfxGain(uint32_t sfx_volume) {
-  const float norm = float(std::min<uint32_t>(sfx_volume, 10u)) * 0.1f;
-  return norm * norm;
+  return float(std::min<uint32_t>(sfx_volume, 10u)) * 0.1f;
 }
 
 // Clamp CTimer::ms_fTimeScale so slow-motion pitches down cleanly without stalling.

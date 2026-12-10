@@ -26,14 +26,17 @@ inline float SafeFinite(float v, float fallback = 0.0f) {
 
 // RBJ Audio EQ Cookbook biquad coefficient generators matching RAGE's Dat10Synth convention:
 // y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] - a1*y[n-1] - a2*y[n-2].
-// In GTA V optamp.dat10.rel, operand 2 is bandwidth in Hz (e.g. 1001 Hz, 2000-8000 Hz)
-// and operand 3 is linear amplitude gain (e.g. 0.07 .. 10.0).
+// In GTA V optamp.dat10.rel, operand 2 is bandwidth in Hz and operand 3 uses RAGE's shared
+// Butterworth 1/sqrt(2) = 0.7071 == 0 dB neutral resonance convention (e.g. preset knob 0.0645
+// -> LERP(0.07, 10.0) = 0.7105 ~= 0 dB), so true linear gain = gain_lin * sqrt(2)!
 void CalcPeakingEq(float freq_hz, float bw_hz, float gain_lin, float sr,
                    float& b0, float& b1, float& b2, float& a1, float& a2) {
+  constexpr float kSqrt2 = 1.4142135623730950488f;
   const float fc = std::clamp(SafeFinite(freq_hz, 1000.0f), 25.0f, sr * 0.44f);
   const float bw = std::max(SafeFinite(bw_hz, fc), 10.0f);
   const float q = std::clamp(fc / bw, 0.35f, 8.0f);
-  const float A = std::sqrt(std::clamp(SafeFinite(gain_lin, 1.0f), 0.0625f, 4.0f));
+  const float eff_gain = SafeFinite(gain_lin, 0.70710678f) * kSqrt2;
+  const float A = std::sqrt(std::clamp(eff_gain, 0.0625f, 4.0f));
   const float w0 = kTwoPi * fc / sr;
   const float cs = std::cos(w0);
   const float sn = std::sin(w0);
@@ -49,11 +52,13 @@ void CalcPeakingEq(float freq_hz, float bw_hz, float gain_lin, float sr,
 
 void CalcShelf(bool high_shelf, float freq_hz, float bw_hz, float gain_lin, float sr,
                float& b0, float& b1, float& b2, float& a1, float& a2) {
+  constexpr float kSqrt2 = 1.4142135623730950488f;
   const float fc = std::clamp(SafeFinite(freq_hz, high_shelf ? 4000.0f : 120.0f), 25.0f, sr * 0.44f);
   const float bw = std::max(SafeFinite(bw_hz, fc), 10.0f);
   // Keep shelf slope S in [0.35, 1.0] (S <= 1 guarantees monotonic shelf with zero resonant ringing).
   const float S = std::clamp(fc / bw, 0.35f, 1.0f);
-  const float A = std::sqrt(std::clamp(SafeFinite(gain_lin, 1.0f), 0.0625f, 4.0f));
+  const float eff_gain = SafeFinite(gain_lin, 0.70710678f) * kSqrt2;
+  const float A = std::sqrt(std::clamp(eff_gain, 0.0625f, 4.0f));
   const float w0 = kTwoPi * fc / sr;
   const float cs = std::cos(w0);
   const float sn = std::sin(w0);
@@ -176,12 +181,12 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
     size_t inst_size = 0;
 
     switch (op) {
-      case 0x00: {  // COPY_BUFFER
+      case 0x00: {  // COPY_BUFFER (outputs destinations followed by 1 source buffer)
         inst_size = 4 + size_t(outputs) * 2;
-        if (p + inst_size > bc_len) break;
-        const float* src = buf_ptr(Rd16(args));
-        for (int o = 0; o < int(outputs) - 1; ++o) {
-          float* dst = buf_ptr(Rd16(args + 2 + o * 2));
+        if (p + inst_size > bc_len || outputs == 0) break;
+        const float* src = buf_ptr(Rd16(args + size_t(outputs) * 2));
+        for (int o = 0; o < int(outputs); ++o) {
+          float* dst = buf_ptr(Rd16(args + size_t(o) * 2));
           if (dst != src) std::memcpy(dst, src, n * sizeof(float));
         }
         break;
@@ -276,13 +281,16 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         }
         break;
       }
-      case 0x2D: {  // LERP_BUFFER (t in buf, min, max)
+      case 0x2D: {  // LERP_BUFFER (t in buf clamped [0..1], min, max)
         inst_size = 8;
         if (p + inst_size > bc_len) break;
         float* b = buf_ptr(Rd16(args));
         const float lo = ReadScalar(Rd16(args + 2));
         const float hi = ReadScalar(Rd16(args + 4));
-        for (size_t i = 0; i < n; ++i) b[i] = lo + b[i] * (hi - lo);
+        for (size_t i = 0; i < n; ++i) {
+          const float t = std::clamp(b[i], 0.0f, 1.0f);
+          b[i] = lo + t * (hi - lo);
+        }
         break;
       }
       case 0x2F: {  // LERP_SCALAR (t, min, max)
@@ -294,17 +302,17 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
         WriteReg(Rd16(args), lo + t * (hi - lo));
         break;
       }
-      case 0x36: {  // ENVELOPE_FOLLOWER_BUFFER
+      case 0x36: {  // ENVELOPE_FOLLOWER_BUFFER (half-wave positive tracking; preserves signed transient residuals!)
         inst_size = 10;
         if (p + inst_size > bc_len) break;
         float* b = buf_ptr(Rd16(args));
-        const float atk = std::max(0.001f, ReadScalar(Rd16(args + 2)));
-        const float rel = std::max(0.001f, ReadScalar(Rd16(args + 4)));
+        const float atk = std::max(0.0001f, ReadScalar(Rd16(args + 2)));
+        const float rel = std::max(0.0001f, ReadScalar(Rd16(args + 4)));
         StateBlock& st = state_ref(Rd16(args + 6));
         const float ca = 1.0f - std::exp(-1.0f / (atk * sample_rate));
         const float cr = 1.0f - std::exp(-1.0f / (rel * sample_rate));
         for (size_t i = 0; i < n; ++i) {
-          const float x = std::fabs(b[i]);
+          const float x = std::max(0.0f, b[i]);
           const float c = (x > st.env) ? ca : cr;
           st.env += (x - st.env) * c;
           b[i] = st.env;
@@ -400,29 +408,57 @@ void Dat10SynthVm::ProcessBlock(float* io_buf, size_t frames, float sample_rate,
       }
       case 0x55:    // ENVELOPE_GEN__R_LINEAR_T_INTERRUPTIBLE
       case 0x58: {  // ENVELOPE_GEN__R_EXP_T_INTERRUPTIBLE
+        // RAGE 7 inputs: (PreDelay, Attack, Hold, Decay, Sustain, Release, Trigger) + state block!
         inst_size = (outputs == 2) ? 22 : 20;
         if (p + inst_size > bc_len) break;
         float* out_b = buf_ptr(Rd16(args + 0));
         const size_t ioff = (outputs == 2) ? 4 : 2;
         const float atk = std::max(0.002f, ReadScalar(Rd16(args + ioff + 2)));
-        const float dec = std::max(0.002f, ReadScalar(Rd16(args + ioff + 4)));
-        const float sus = std::clamp(ReadScalar(Rd16(args + ioff + 6)), 0.0f, 1.0f);
+        const float hold = std::max(0.0f, ReadScalar(Rd16(args + ioff + 4)));
+        const float dec = std::max(0.002f, ReadScalar(Rd16(args + ioff + 6)));
+        const float sus = std::clamp(ReadScalar(Rd16(args + ioff + 8)), 0.0f, 1.0f);
         const float rel = std::max(0.002f, ReadScalar(Rd16(args + ioff + 10)));
         const float trig = ReadScalar(Rd16(args + ioff + 12));
         StateBlock& st = state_ref(Rd16(args + ioff + 14));
-        if (trig > 0.5f && st.stage == 0) st.stage = 1;
-        else if (trig <= 0.5f && st.stage > 0 && st.stage < 4) st.stage = 4;
+        const bool trig_hi = (trig > 0.5f);
+        if (trig_hi && !st.prev_trig) {
+          st.stage = 1;  // rising edge: start Attack
+          st.hold_timer = 0.0f;
+        } else if (!trig_hi && st.stage > 0 && st.stage < 5) {
+          st.stage = 5;  // trigger fell: start Release
+        }
+        st.prev_trig = trig_hi;
         const float dt = 1.0f / sample_rate;
+        const bool exp_curve = (op == 0x58);
+        const float dec_alpha = exp_curve ? (1.0f - std::exp(-4.6f * dt / dec)) : 0.0f;
+        const float rel_alpha = exp_curve ? (1.0f - std::exp(-4.6f * dt / rel)) : 0.0f;
         for (size_t i = 0; i < n; ++i) {
-          if (st.stage == 1) {
+          if (st.stage == 1) {  // Attack
             st.env += dt / atk;
-            if (st.env >= 1.0f) { st.env = 1.0f; st.stage = 2; }
-          } else if (st.stage == 2) {
-            st.env -= dt * (1.0f - sus) / dec;
-            if (st.env <= sus) { st.env = sus; st.stage = 3; }
-          } else if (st.stage == 4) {
-            st.env -= dt / rel;
-            if (st.env <= 0.0f) { st.env = 0.0f; st.stage = 0; }
+            if (st.env >= 1.0f) {
+              st.env = 1.0f;
+              st.hold_timer = hold;
+              st.stage = (hold > 1e-4f) ? 2 : 3;
+            }
+          } else if (st.stage == 2) {  // Hold
+            st.hold_timer -= dt;
+            if (st.hold_timer <= 0.0f) st.stage = 3;
+          } else if (st.stage == 3) {  // Decay -> Sustain
+            if (exp_curve) {
+              st.env += (sus - st.env) * dec_alpha;
+              if (std::fabs(st.env - sus) <= 1e-3f) { st.env = sus; st.stage = 4; }
+            } else {
+              st.env -= dt * (1.0f - sus) / dec;
+              if (st.env <= sus) { st.env = sus; st.stage = 4; }
+            }
+          } else if (st.stage == 5) {  // Release -> 0
+            if (exp_curve) {
+              st.env -= st.env * rel_alpha;
+              if (st.env <= 1e-3f) { st.env = 0.0f; st.stage = 0; }
+            } else {
+              st.env -= dt / rel;
+              if (st.env <= 0.0f) { st.env = 0.0f; st.stage = 0; }
+            }
           }
           out_b[i] = st.env;
         }

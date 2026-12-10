@@ -36,7 +36,11 @@ inline float ComputeConeGain(const Vec3& dir_to_listener, const Vec3& cone_axis,
 inline float ComputeDistanceAtten(float dist, float rolloff_scale, bool is_player) {
   const float max_dist = is_player ? 90.0f : 55.0f;
   if (dist >= max_dist) return 0.0f;
-  const float scale = std::clamp(rolloff_scale, 0.45f, 2.2f);
+  // Retail game.dat151.rel stores max_rolloff_player = 6.0 and max_rolloff_npc = 3.0.
+  // Normalize by 3.0 so NPC = 1.0 (steep drop into street ambience) and Player = 2.0 (2:1 separation!),
+  // instead of saturating both at 2.2 (+6 to +12 dB overly loud AI traffic!).
+  const float norm_rolloff = (rolloff_scale > 2.2f) ? (rolloff_scale / 3.0f) : rolloff_scale;
+  const float scale = std::clamp(norm_rolloff, 0.45f, 2.0f);
   const float d_eff = std::max(0.0f, dist - 2.4f);
   // Steep inverse-square-like acoustic rolloff so distant AI traffic drops cleanly into ambience:
   //   3 m -> 0.89 (-1 dB), 10 m -> 0.26 (-12 dB), 20 m -> 0.08 (-22 dB), 35 m -> 0.028 (-31 dB).
@@ -203,8 +207,12 @@ float SpatialSmoother::SetTarget(const DualEmitterSpatial& spat, float eng_scale
   tgt_[7] = spat.exhaust_pan.fc * xg;
   tgt_[8] = spat.exhaust_pan.bl * xg;
   tgt_[9] = spat.exhaust_pan.br * xg;
+  tgt_eng_gain_ = spat.audible ? eg : 0.0f;
+  tgt_exh_gain_ = spat.audible ? xg : 0.0f;
   if (!initialized_) {
     for (int i = 0; i < 10; ++i) cur_[i] = tgt_[i];
+    cur_eng_gain_ = tgt_eng_gain_;
+    cur_exh_gain_ = tgt_exh_gain_;
     initialized_ = true;
   }
   return 1.0f - std::exp(-1.0f / std::max(1.0f, sample_rate * std::max(0.001f, tau_sec)));
@@ -214,6 +222,8 @@ void SpatialSmoother::StepAndAdd(float alpha, float eng_sample, float exh_sample
   for (int i = 0; i < 10; ++i) {
     cur_[i] += (tgt_[i] - cur_[i]) * alpha;
   }
+  cur_eng_gain_ += (tgt_eng_gain_ - cur_eng_gain_) * alpha;
+  cur_exh_gain_ += (tgt_exh_gain_ - cur_exh_gain_) * alpha;
   bed[0] += eng_sample * cur_[0] + exh_sample * cur_[5];  // FL
   bed[1] += eng_sample * cur_[1] + exh_sample * cur_[6];  // FR
   bed[2] += eng_sample * cur_[2] + exh_sample * cur_[7];  // FC
@@ -222,14 +232,16 @@ void SpatialSmoother::StepAndAdd(float alpha, float eng_sample, float exh_sample
 }
 
 float ComputeTunnelWetness(const WorldAudioState& world) {
+  // Drive tunnel/garage/underpass reverb ONLY from GTA IV's real acoustic environment wetness
+  // (audEnvironment +0x174C / +0x1754..+0x1760) + true interior flags — NEVER from CAudioZones
+  // box count (0x01359A90), which includes open-air neighborhood/park/bridge boxes!
   float wet = 0.0f;
-  if (world.interior_scene) wet = std::max(wet, 0.36f);
-  if (world.interior_fade > 0.01f) wet = std::max(wet, 0.42f * std::clamp(world.interior_fade, 0.0f, 1.0f));
-  if (world.active_audio_zone_boxes > 0) {
-    // CAudioZones active box zones (Booth Tunnel, bridges, underpasses, garages).
-    wet = std::max(wet, 0.34f + 0.06f * float(std::min<int32_t>(world.active_audio_zone_boxes, 3)));
+  if (world.interior_scene) wet = std::max(wet, 0.34f);
+  if (world.interior_fade > 0.02f) wet = std::max(wet, 0.40f * std::clamp(world.interior_fade, 0.0f, 1.0f));
+  if (world.env_reverb_wet > 0.02f) {
+    wet = std::max(wet, 0.48f * std::clamp(world.env_reverb_wet, 0.0f, 1.0f));
   }
-  return std::clamp(wet, 0.0f, 0.52f);
+  return std::clamp(wet, 0.0f, 0.50f);
 }
 
 void CabinLowPass::Reset() {

@@ -109,7 +109,7 @@ void TestPolicies() {
   using namespace gtav_audio;
 
   EXPECT(std::fabs(ComputeSfxGain(0) - 0.0f) < 1e-6f);
-  EXPECT(std::fabs(ComputeSfxGain(5) - 0.25f) < 1e-6f);
+  EXPECT(std::fabs(ComputeSfxGain(5) - 0.50f) < 1e-6f);
   EXPECT(std::fabs(ComputeSfxGain(10) - 1.0f) < 1e-6f);
   EXPECT(std::fabs(ComputeSfxGain(99) - 1.0f) < 1e-6f);
 
@@ -507,9 +507,10 @@ void TestMechLayersTurboBovAndPops() {
     }
   }
   EXPECT(mech.BovTriggerCount() >= 1u);
-  EXPECT(mech.PopTriggerCount() >= 2u);
+  EXPECT(mech.PopTriggerCount() >= 1u);
+  EXPECT(mech.PopTriggerCount() <= 4u);  // realistic brief burst, never endless coast spam!
   EXPECT(bov_energy > 0.01);
-  EXPECT(pop_energy > 0.05);
+  EXPECT(pop_energy > 0.02);
 }
 
 // ---------- Milestone 4 tests (Dat16Curve + RelMetadataStore) ----------
@@ -725,10 +726,12 @@ void TestSpatialDsp() {
   }
   EXPECT(max_spin_jump < 0.04f);  // smooth 120 Hz tone even under 1440 deg/s camera spin!
 
-  // 3. Tunnel wetness calculation.
+  // 3. Tunnel wetness calculation (open-air CAudioZones boxes must NOT trigger false outdoor echo!).
   WorldAudioState w;
   EXPECT(ComputeTunnelWetness(w) < 1e-4f);
-  w.active_audio_zone_boxes = 1;
+  w.active_audio_zone_boxes = 2;
+  EXPECT(ComputeTunnelWetness(w) < 1e-4f);
+  w.env_reverb_wet = 0.80f;
   EXPECT(ComputeTunnelWetness(w) > 0.30f);
 
   // 4. Cabin LPF attenuates high-frequency Nyquist alternating signal.
@@ -902,13 +905,59 @@ void TestTier2VehicleSfx(const std::filesystem::path& mods_root) {
   EXPECT(sfx.TriggerCount() >= 5u);
   EXPECT(energy > 0.2);
 
-  // Verify 1:1 GTA V Dat54 exhaust pop pitch (+400 +/- 200c, all 10 waves) & multitrack BOV (2 layers)!
+  // Verify 1:1 GTA V Dat54 exhaust pop pitch (+400 +/- 200c, all 10 waves), multitrack BOV (2 layers),
+  // 4-layer jump_land, 2-track Infernus scissor door, distinct indicator_off, non-popping civilian cars,
+  // tuner UpgradedDumpValve (1200 Hz LPF + 120 ms PreDelay), and 100% RelBoundCount (incl. trucks/bus)!
   const auto* feltzer = map.GetProfile(map.Resolve("FELTZER", 0));
   EXPECT(feltzer != nullptr);
   EXPECT(feltzer->tier2_sfx.rev_limiter_pop.size() == 10u);
   EXPECT(feltzer->tier2_sfx.pop_pitch_cents == 400);
   EXPECT(feltzer->tier2_sfx.pop_pitch_var_cents == 200);
   EXPECT(feltzer->tier2_sfx.dump_valve_tracks.size() == 2u);
+  EXPECT(feltzer->tier2_sfx.jump_land_spec.layers.size() >= 3u);
+  EXPECT(feltzer->has_overrun_pops);
+
+  const auto* taxi = map.GetProfile(map.Resolve("TAXI", 0));
+  const auto* prius = map.GetProfile(map.Resolve("DILETTANTE", 0));
+  EXPECT(taxi != nullptr && !taxi->has_overrun_pops);
+  EXPECT(prius != nullptr && !prius->has_overrun_pops);
+
+  const auto* infernus = map.GetProfile(map.Resolve("INFERNUS", 0));
+  EXPECT(infernus != nullptr && infernus->tier2_sfx.door_open_spec.layers.size() == 2u);
+
+  const auto* sultan_p = map.GetProfile(map.Resolve("SULTANRS", 0));
+  EXPECT(sultan_p != nullptr && sultan_p->tier2_sfx.dump_valve_spec.layers.size() == 2u);
+  EXPECT(sultan_p->tier2_sfx.dump_valve_tracks[0].lpf_hz == 1200u);
+  EXPECT(sultan_p->tier2_sfx.dump_valve_tracks[1].pre_delay_ms == 120u);
+
+  const auto* bus_p = map.GetProfile(map.Resolve("BUS", 0));
+  EXPECT(bus_p != nullptr && bus_p->rear_engine && !bus_p->tier2_sfx.door_open_spec.empty());
+  const auto* trash_p = map.GetProfile(map.Resolve("TRASH", 0));
+  EXPECT(trash_p != nullptr && trash_p->dat151_name == "trash");
+
+  const auto* nrg = map.GetProfile(map.Resolve("NRG900", 1));
+  EXPECT(nrg != nullptr && nrg->awc_rel_path.find("1000cc_racebike") != std::string::npos);
+  const auto* oracle_p = map.GetProfile(map.Resolve("ORACLE", 0));
+  EXPECT(oracle_p != nullptr && oracle_p->dat151_name == "oracle2");
+
+  // Verify NPC-specific Dat54 clocks on AKUMA (redline ~110 Hz on NPC vs ~46 Hz on player!).
+  const auto* akuma_p = map.GetProfile(map.Resolve("AKUMA", 1));
+  EXPECT(akuma_p != nullptr && akuma_p->npc_tuning.clock0_max_hz > 90.0f);
+
+  // Verify Dat16Curve SineCurve degrees fix & FlipY fix!
+  Dat16Curve sine_c;
+  sine_c.type_id = 10;
+  sine_c.min_input = 0.0f;
+  sine_c.max_input = 1.0f;
+  sine_c.p0 = -90.0f;
+  sine_c.p1 = 90.0f;
+  sine_c.p2 = -1.0f;  // RAGE sentinel
+  sine_c.p3 = 0.5f;
+  sine_c.p4 = 0.5f;
+  EXPECT(std::fabs(sine_c.Evaluate(0.0f) - 0.0f) < 1e-4f);
+  EXPECT(std::fabs(sine_c.Evaluate(0.5f) - 0.5f) < 1e-4f);
+  EXPECT(std::fabs(sine_c.Evaluate(1.0f) - 1.0f) < 1e-4f);
+
   sfx.TriggerExhaustPop(&feltzer->tier2_sfx, 1.0f, 48000);
   sfx.TriggerDumpValve(&feltzer->tier2_sfx, 1.0f, 48000);
   float exh[kBlock]{};

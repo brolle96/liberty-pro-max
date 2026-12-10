@@ -20,6 +20,11 @@
 #include "hook_util.h"
 #include "option.h"
 
+// Forward declaration for LPM's real turn-indicator state (src/vehicles_misc.cpp).
+namespace recomp::gen {
+bool IsPlayerTurnIndicatorActive(uint32_t veh_ptr);
+}
+
 namespace recomp::gen::gtav_audio {
 
 namespace {
@@ -85,15 +90,22 @@ constexpr uint32_t kVehHornCounter = 0x133Cu;
 constexpr uint32_t kVehType = 0x1354u;
 
 constexpr uint32_t kWheelStride = 0x170u;
-constexpr uint32_t kWheelSuspForceZ = 0x0F8u;
+constexpr uint32_t kWheelSuspComp = 0x070u;       // current vertical suspension compression (008310F0.inc:2958)
+constexpr uint32_t kWheelSuspCompPrev = 0x074u;   // previous physics-step compression (008310F0.inc:2964)
 constexpr uint32_t kWheelTrackIntensity = 0x130u;
 constexpr uint32_t kWheelFlags = 0x164u;
 
-// Verified audVehicleAudioEntity / audVehicleVariables offsets (1.0.8.0).
+// Verified audVehicleAudioEntity / audVehicleVariables / audEnvironment offsets (1.0.8.0).
 constexpr uint32_t kAudEntVehicle = 0x0820u;
+constexpr uint32_t kAudEntCabinLpfHz = 0x0AECu;   // computed cabin filter cutoff (00835A30.inc:617)
+constexpr uint32_t kAudEnvReverbWet = 0x174Cu;    // audEnvironment scalar reverb wetness (007B3BD0)
+constexpr uint32_t kAudEnvReverbRooms = 0x1754u;  // 4-room small/med/large/huge sends (007B3C00)
 constexpr uint32_t kVarsGear = 0x0004u;
 constexpr uint32_t kVarsRawRevs = 0x0008u;
 constexpr uint32_t kVarsRawThrottle = 0x000Cu;
+constexpr uint32_t kVarsExhaustIdleVolDb = 0x0018u;  // read by 0082CAE0 [+0x844] & 0082C720 backfire!
+constexpr uint32_t kVarsEngineIdleVolDb = 0x001Cu;   // read by 0082CAE0 [+0x840] & 0082DAB0 turbo/BOV!
+constexpr uint32_t kVarsInductTransVolDb = 0x0028u;  // read by 0082DAB0 transmission & 0082D7A0!
 constexpr uint32_t kVarsDriveWheelSpeed = 0x0030u;
 constexpr uint32_t kVarsSpeedRatio = 0x0038u;
 constexpr uint32_t kVarsEngineVolDb = 0x0054u;
@@ -228,6 +240,16 @@ WorldAudioState ReadWorldState() {
   w.cutscene_active = Rd32(kCutsceneState) != 0;
   w.interior_scene = Rd8(kInteriorScene) != 0;
   w.interior_fade = std::clamp(SafeFinite(RdF32(kInteriorFade), 0.0f), 0.0f, 1.0f);
+  // Read GTA IV's real acoustic environment wetness (audEnvironment +0x174C & 4-room sends +0x1754..+0x1760)
+  // so tunnel reverb ONLY engages in actual tunnels/underpasses/garages, never open-air CAudioZones!
+  const float env_wet = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbWet), 0.0f), 0.0f, 1.0f);
+  const float r0 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x00u), 0.0f), 0.0f, 1.0f);
+  const float r1 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x04u), 0.0f), 0.0f, 1.0f);
+  const float r2 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x08u), 0.0f), 0.0f, 1.0f);
+  const float r3 = std::clamp(SafeFinite(RdF32(kAudioEnv + kAudEnvReverbRooms + 0x0Cu), 0.0f), 0.0f, 1.0f);
+  // Large/huge rooms (r2/r3 = tunnels, bridges, garages) drive strong reverb; tiny ambient bleed ignored.
+  const float room_wet = std::clamp(r1 * 0.45f + r2 * 0.85f + r3 * 1.0f + r0 * 0.25f, 0.0f, 1.0f);
+  w.env_reverb_wet = std::max(env_wet, room_wet);
   w.active_audio_zone_boxes = int32_t(Rd32(kAudioZoneActiveBoxes));
   return w;
 }
@@ -325,8 +347,10 @@ VehicleTelemetry ReadVehicle(uint32_t veh, uint32_t vars_ptr, bool is_player, ui
   v.handbrake_on = (flags & 0x80u) != 0u;
   v.siren_on = (flags2 & 0x1000u) != 0u;
   v.horn_active = Rd32(veh + kVehHornCounter) != 0u;
-  // Hazard lights (0x02) or Liberty Pro Max turn indicator bits (0x04 / 0x08).
-  v.indicator_active = (light_flags & 0x0Eu) != 0u;
+  // Hazard lights (0x02) OR Liberty Pro Max's real turn-indicator state (g_ind.side in vehicles_misc.cpp).
+  // (Never check CVehicle+0xF6C bits 0x04/0x08 — those are non-blinking/taxi flags in stock GTA IV!)
+  v.indicator_active =
+      ((light_flags & 0x02u) != 0u) || (is_player && ::recomp::gen::IsPlayerTurnIndicatorActive(veh));
   v.indicator_blink_on = (((uint32_t(Rd16(veh + kVehBlinkOffset)) + clock_ms) >> 9) & 1u) != 0u;
 
   // Read CVehicleDoor open bitmask (+0xFD8 / +0xFDC) via verified float angle + hysteresis.
@@ -335,23 +359,29 @@ VehicleTelemetry ReadVehicle(uint32_t veh, uint32_t vars_ptr, bool is_player, ui
   if (is_player) g_state.player_door_mask = v.door_open_mask;
 
   // Read CVehicleWheel state (+0xFD0 / +0xFD4) for Tier 2 jump landings, suspension, and skids.
+  // Use GTA IV's exact physics-step suspension compression delta (CWheel +0x070 - +0x074, 008310F0.inc:2958)
+  // taking max across wheels so single-wheel curb hits aren't diluted and triggers are FPS-independent!
   if (is_player) {
     const uint32_t wheels = Rd32(veh + kVehWheels);
     const uint32_t wcnt = std::min<uint32_t>(Rd32(veh + kVehWheelCount), 8u);
     v.wheel_count = static_cast<uint8_t>(wcnt);
     uint8_t on_ground = 0;
     float max_skid = 0.0f;
-    float susp_sum = 0.0f;
+    float max_susp_delta = 0.0f;
     if (wheels && wcnt > 0u) {
       for (uint32_t i = 0; i < wcnt; ++i) {
         const uint32_t wp = wheels + i * kWheelStride;
         if ((Rd32(wp + kWheelFlags) & 2u) != 0u) ++on_ground;
         const float skid = std::fabs(RdF32(wp + kWheelTrackIntensity));
         if (std::isfinite(skid)) max_skid = std::max(max_skid, skid);
-        const float sz = RdF32(wp + kWheelSuspForceZ);
-        if (std::isfinite(sz)) susp_sum += sz;
+        const float c_now = RdF32(wp + kWheelSuspComp);
+        const float c_prev = RdF32(wp + kWheelSuspCompPrev);
+        if (std::isfinite(c_now) && std::isfinite(c_prev)) {
+          const float d = c_now - c_prev;
+          if (std::fabs(d) > std::fabs(max_susp_delta)) max_susp_delta = d;
+        }
       }
-      v.susp_compression = susp_sum / float(wcnt);
+      v.susp_compression = std::clamp(max_susp_delta, -1.0f, 1.0f);
     }
     v.wheels_on_ground = on_ground;
     v.max_skid_intensity = max_skid;
@@ -573,7 +603,8 @@ void PopulateActiveAiVehicles(AudioSceneSnapshot& dst, uint32_t player_veh) {
 }
 
 void PublishPlayerSnapshot(const ::recomp::Ctx& c, uint32_t veh, uint32_t vars_ptr, bool muted,
-                           float stock_engine_db, float stock_exhaust_db) {
+                           float stock_engine_db, float stock_exhaust_db,
+                           uint32_t audio_entity = 0) {
   const WorldAudioState world = ReadWorldState();
   const ListenerTelemetry listener = ReadListener(c, world.frame);
 
@@ -592,6 +623,10 @@ void PublishPlayerSnapshot(const ::recomp::Ctx& c, uint32_t veh, uint32_t vars_p
   dst.listener = listener;
   if (veh) {
     dst.player = ReadVehicle(veh, vars_ptr, true, world.clock_ms, muted, stock_engine_db, stock_exhaust_db);
+    if (audio_entity) {
+      const float lpf = SafeFinite(RdF32(audio_entity + kAudEntCabinLpfHz), 24000.0f);
+      if (lpf >= 400.0f && lpf <= 24000.0f) dst.player.cabin_lpf_hz = lpf;
+    }
   } else {
     g_state.last_player_veh = 0;
     g_state.last_player_handle = kNone;
@@ -723,10 +758,18 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
     }
     mute = ShouldMuteStockEngine(true, MuteStockEngineEnabled(), true, veh_type, active_bank_id);
     if (mute) {
+      // Mute ALL stock GTA IV engine/exhaust/idle-ramp/backfire-audio/turbo/trans variables:
+      // +0x54/+0x58 = main loops (0082CAE0 [+0x828..+0x834]),
+      // +0x18 = exhaust idle/ramp (0082CAE0 [+0x844]) & stock backfire sound (0082C720, keeps flames!),
+      // +0x1C = engine idle/ramp (0082CAE0 [+0x840]) & stock turbo/BOV (0082DAB0),
+      // +0x28 = stock induction/transmission whine (0082DAB0) & rattle (0082D7A0).
       WrF32(vars_ptr + kVarsEngineVolDb, kMutedVolumeDb);
       WrF32(vars_ptr + kVarsExhaustVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsExhaustIdleVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsEngineIdleVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsInductTransVolDb, kMutedVolumeDb);
     }
-    PublishPlayerSnapshot(c, veh, vars_ptr, mute, stock_engine_db, stock_exhaust_db);
+    PublishPlayerSnapshot(c, veh, vars_ptr, mute, stock_engine_db, stock_exhaust_db, audio_entity);
   } else if (AiTrafficEnabled() && IsSupportedGroundVehicle(veh_type) && info.bank_id >= 0) {
     const uint32_t clock_ms = Rd32(kClockMs);
     const bool in_top_ai = UpdateAiTracker(veh, vars_ptr, clock_ms, stock_engine_db, stock_exhaust_db, false);
@@ -734,6 +777,9 @@ void OnPopulateVehicleVariables(const ::recomp::Ctx& c, uint32_t audio_entity, u
       mute = true;
       WrF32(vars_ptr + kVarsEngineVolDb, kMutedVolumeDb);
       WrF32(vars_ptr + kVarsExhaustVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsExhaustIdleVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsEngineIdleVolDb, kMutedVolumeDb);
+      WrF32(vars_ptr + kVarsInductTransVolDb, kMutedVolumeDb);
     }
     // When player is on foot, still publish top-8 AI traffic once per game frame so sidewalk pass-bys work!
     if (player_veh == 0u) {
@@ -782,18 +828,34 @@ bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bo
   const uint32_t veh_type = Rd32(veh + kVehType);
   if (!IsSupportedGroundVehicle(veh_type)) return false;
 
-  // Intercept player's car OR the car Niko is right next to while entering/exiting (< 5.5 m)!
+  // Intercept player's car OR the car Niko is right next to while entering/exiting (< 5.5 m),
+  // computing true distance attenuation and left/right pan so passenger & NPC doors sound 3D!
   const uint32_t ped = PlayerPed();
   const uint32_t player_veh = PlayerVehicle(ped);
-  bool near_player = (veh == player_veh) || (ped != 0u && Rd32(veh + kVehDriver) == ped);
-  if (!near_player && ped != 0u) {
+  const bool is_player_car = (veh == player_veh) || (ped != 0u && Rd32(veh + kVehDriver) == ped);
+  bool near_player = is_player_car;
+  float dist = 0.0f;
+  float pan = (door_bone == 0x22u || door_bone == 0x24u) ? 0.30f : -0.30f;
+  if (ped != 0u) {
     const uint32_t pmat = Rd32(ped + kVehMatrix);
     const uint32_t vmat = Rd32(veh + kVehMatrix);
     if (pmat && vmat) {
       const float dx = RdF32(vmat + 0x30u) - RdF32(pmat + 0x30u);
       const float dy = RdF32(vmat + 0x34u) - RdF32(pmat + 0x34u);
       const float dz = RdF32(vmat + 0x38u) - RdF32(pmat + 0x38u);
-      near_player = (dx * dx + dy * dy + dz * dz) < (5.5f * 5.5f);
+      if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz)) {
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        dist = std::sqrt(d2);
+        if (!near_player) near_player = (d2 < 5.5f * 5.5f);
+        if (!is_player_car && dist > 0.35f) {
+          const float rx = RdF32(pmat + 0x00u);
+          const float ry = RdF32(pmat + 0x04u);
+          const float rz = RdF32(pmat + 0x08u);
+          if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
+            pan = std::clamp((dx * rx + dy * ry + dz * rz) / dist, -0.80f, 0.80f);
+          }
+        }
+      }
     }
   }
   if (!near_player) return false;
@@ -818,8 +880,23 @@ bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bo
 
   uint8_t packed_kind = is_boot ? (is_open ? 2u : 3u) : (is_open ? 0u : 1u);
   if (is_soft) packed_kind |= 0x80u;
-  PushDoorEvent(info.bank_id, packed_kind);
+  const uint8_t door_slot = static_cast<uint8_t>(door_bone % 6u);
+  const float dist_atten = is_player_car ? 1.0f : std::clamp(1.0f / (1.0f + dist * 0.35f), 0.25f, 1.0f);
+  PushDoorEvent(info.bank_id, packed_kind, is_boot ? 0.0f : pan, dist_atten, door_slot);
   return true;
+}
+
+bool TryInterceptJumpLandSound(uint32_t audio_entity) {
+  if (!g_state.active.load(std::memory_order_acquire) || !Tier2SfxEnabled() ||
+      !audio_entity || !IsResidentBankReady() || !EnsureMixerAttached()) {
+    return false;
+  }
+  const uint32_t veh = Rd32(audio_entity + kAudEntVehicle);
+  if (!veh) return false;
+  const uint32_t ped = PlayerPed();
+  const uint32_t player_veh = PlayerVehicle(ped);
+  if (veh != player_veh) return false;
+  return IsSupportedGroundVehicle(Rd32(veh + kVehType));
 }
 
 bool ShouldMuteStockDoors(uint32_t) { return false; }

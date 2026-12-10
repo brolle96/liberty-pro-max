@@ -39,25 +39,36 @@ struct GranularVoiceTuning {
   float exhaust_bus_gain = 0.58f;
   float exhaust_sat_drive = 1.0f;  // clean linear bus (no fuzz distortion at high revs)
 
-  // Subtle authentic GTA V gear-change drivetrain wobble + clutch dip.
-  float wobble_length_sec = 0.18f;
-  float wobble_speed_hz = 8.0f;
-  float wobble_pitch_cents = 22.0f;
-  float wobble_vol_db = 1.2f;
-  float clutch_dip_sec = 0.075f;
-  float clutch_dip_gain = 0.72f;
+  // Dynamic Dat151 PostSubmix volume shaping (dB, 0 = flat).
+  float engine_revs_vol_db = 0.0f;
+  float exhaust_revs_vol_db = 0.0f;
+  float engine_throttle_vol_db = 0.0f;
+  float exhaust_throttle_vol_db = 0.0f;
+  float engine_idle_vol_db = 0.0f;
+  float exhaust_idle_vol_db = 0.0f;
+  float exhaust_proximity_vol_db = 0.0f;
+  float revs_inc_smoothing_sec = 0.022f;
 
-  // Rev-limiter fuel-cut bounce (play N combustion grains, fuel-cut M grains:
-  // drops load to decel + dips pitch by ~4.5% + gentle volume cut — never mutes to dead air!).
+  // Authentic GTA V gear-change drivetrain wobble + per-bus clutch dip (0 = disabled).
+  float wobble_length_sec = 0.0f;
+  float wobble_speed_hz = 8.0f;
+  float wobble_pitch_cents = 0.0f;
+  float wobble_vol_db = 0.0f;
+  float clutch_dip_sec = 0.075f;
+  float engine_clutch_dip_gain = 1.0f;
+  float exhaust_clutch_dip_gain = 1.0f;
+
+  // Rev-limiter fuel-cut bounce (play N combustion grains, fuel-cut M grains).
   uint32_t rev_limiter_grains_to_play = 4;
   uint32_t rev_limiter_grains_to_skip = 3;
-  float rev_limiter_volume_cut = 0.24f;  // fractional cut (0.24 -> 0.76 remaining gain)
+  float rev_limiter_volume_cut = 0.24f;  // Dat151 fraction (mapped to deep fuel-cut drop)
   float rev_limiter_pitch_drop = 0.045f; // ~4.5% RPM bounce dip during fuel cut
 };
 
 struct GranularControlInput {
   float rpm_norm = 0.0f;         // normalized [0.0 .. 1.0] (0 = idle, 1 = redline)
   float throttle = 0.0f;         // [0.0 .. 1.0]
+  float proximity = 1.0f;        // [0.0 = far .. 1.0 = close] for ExhaustProximityVolume
   float time_scale = 1.0f;       // slow-motion pitch/clock scale [0.15 .. 1.0]
   float doppler_ratio = 1.0f;    // external Doppler pitch multiplier [0.70 .. 1.40]
   float master_gain = 1.0f;      // combined SFX slider + global mute fade
@@ -102,9 +113,10 @@ class GranularEngineVoice {
     uint32_t fade_pos = 0;
     uint32_t fade_len = 48;
 
-    // Steady-RPM loop walk state.
+    // Steady-RPM loop walk state (style == 2 uses ping-pong walk direction!).
     int32_t active_loop = -1;
     size_t loop_cursor = 0;
+    int32_t loop_dir = 1;
   };
 
   uint32_t PickNextGrain(ChannelState& ch, float target_hz, bool steady_rpm,

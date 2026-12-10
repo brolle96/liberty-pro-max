@@ -42,6 +42,7 @@ void OnUpdateVehicleAudio(const ::recomp::Ctx& c, uint32_t audio_entity);
 //   Returns true if GTA V resident/vehicles.awc handled the door sound (skip GTA IV stock).
 bool TryInterceptDoorSound(uint32_t audio_entity, uint8_t kind, uint32_t door_bone = 0,
                            bool is_soft = false);
+bool TryInterceptJumpLandSound(uint32_t audio_entity);
 
 // Legacy hook compatibility.
 bool ShouldMuteStockDoors(uint32_t audio_entity);

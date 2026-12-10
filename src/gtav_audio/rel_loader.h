@@ -113,15 +113,18 @@ struct Dat151GranularEngineAudioSettings {
 
 struct Dat151VehicleEngineAudioSettings {
   uint32_t name_hash = 0;
-  uint32_t flags = 0;
-  uint32_t turbo_whine_hash = 0;
-  uint32_t dump_valve_hash = 0;
-  uint32_t exhaust_pops_hash = 0;
-  uint32_t gear_trans_loop_hash = 0;
-  uint32_t ignition_hash = 0;
-  float dump_valve_prob = 0.0f;
-  float turbo_spinup_speed = 0.0f;
-  int32_t master_turbo_vol_mb = 0;
+  int32_t master_volume_mb = 0;      // +0x04 (int32 mB, NOT flags!)
+  uint32_t turbo_whine_hash = 0;     // +0x4C
+  uint32_t dump_valve_hash = 0;      // +0x58
+  uint32_t dump_valve_prob = 0;      // +0x5C (0..100)
+  uint32_t turbo_spinup_speed = 0;   // +0x60
+  uint32_t gear_trans_loop_hash = 0; // +0x64
+  uint32_t ignition_hash = 0;        // +0x74
+  uint32_t exhaust_pops_hash = 0;    // +0x80
+  int32_t master_turbo_vol_mb = 0;   // +0x88
+  uint32_t upgraded_dump_valve_hash = 0;   // +0xD0
+  uint32_t upgraded_turbo_whine_hash = 0;  // +0xDC
+  uint32_t upgraded_exhaust_pops_hash = 0; // +0xE4
 };
 
 struct Dat54GranularChannel {
@@ -152,16 +155,29 @@ struct Dat54SimpleSound {
   int16_t header_volume_mb = 0;
   int16_t header_pitch_cents = 0;
   uint16_t header_pitch_var_cents = 0;
+  uint16_t header_pre_delay_ms = 0;
+  uint16_t header_lpf_hz = 0;
+  uint16_t header_attack_ms = 0;
   uint32_t container_hash = 0;
   uint32_t file_hash = 0;
 };
 
 struct Dat54GraphNode {
-  uint8_t type_id = 0;  // 1=Looping, 6=Wrapper, 13=Multitrack, 14=Randomized, 32=SoundSet
+  uint8_t type_id = 0;  // 1=Looping, 2=Envelope, 6=Wrapper, 13=Multitrack, 14=Randomized, 25=VarBlock, 28=ParamTransform, 32=SoundSet
   int16_t header_volume_mb = 0;
   int16_t header_pitch_cents = 0;
   uint16_t header_pitch_var_cents = 0;
+  uint16_t header_pre_delay_ms = 0;
+  uint16_t header_lpf_hz = 0;
+  uint16_t header_attack_ms = 0;
   std::vector<uint32_t> children;
+};
+
+struct Dat54ModularSynthNode {
+  uint32_t synth_def = 0;
+  uint32_t synth_preset = 0;
+  int16_t header_volume_mb = 0;
+  int16_t header_pitch_cents = 0;
 };
 
 struct ResolvedWaveRef {
@@ -170,17 +186,49 @@ struct ResolvedWaveRef {
   float gain = 1.0f;
   int16_t pitch_cents = 0;
   uint16_t pitch_var_cents = 0;
+  uint16_t pre_delay_ms = 0;
+  uint16_t lpf_hz = 0;
+  uint16_t attack_ms = 0;
 };
 
 struct ResidentWaveEntry {
   uint32_t stream_id29 = 0;
+  bool from_collision_bank = false;  // true -> resident/collision.awc, false -> resident/vehicles.awc
   float gain = 1.0f;
   int16_t pitch_cents = 0;
   uint16_t pitch_var_cents = 0;
+  uint16_t pre_delay_ms = 0;
+  uint16_t lpf_hz = 0;
+  uint16_t attack_ms = 0;
+};
+
+struct Tier2SoundLayer {
+  std::vector<ResidentWaveEntry> variants;
+};
+
+struct Tier2SoundSpec {
+  // Multitrack layers play simultaneously; within each layer, 1 variant is randomly selected.
+  std::vector<Tier2SoundLayer> layers;
+  bool empty() const { return layers.empty(); }
 };
 
 struct Tier2SfxBankRefs {
-  std::vector<uint32_t> door_open;      // stream IDs in resident/vehicles.awc
+  // Structured Dat54 specs preserving Multitrack vs Randomized, Volume, Pitch, PreDelay, LPF, Attack!
+  Tier2SoundSpec door_open_spec;
+  Tier2SoundSpec door_close_spec;
+  Tier2SoundSpec boot_open_spec;
+  Tier2SoundSpec boot_close_spec;
+  Tier2SoundSpec susp_up_spec;
+  Tier2SoundSpec susp_down_spec;
+  Tier2SoundSpec jump_land_spec;
+  Tier2SoundSpec handbrake_spec;
+  Tier2SoundSpec indicator_on_spec;
+  Tier2SoundSpec indicator_off_spec;
+  Tier2SoundSpec pop_spec;
+  Tier2SoundSpec dump_valve_spec;
+
+  // Flat resident/vehicles.awc IDs kept for backwards compatibility & diagnostics.
+  std::vector<uint32_t> door_open;
   std::vector<uint32_t> door_close;
   std::vector<uint32_t> boot_open;
   std::vector<uint32_t> boot_close;
@@ -194,7 +242,7 @@ struct Tier2SfxBankRefs {
   int16_t pop_pitch_cents = 400;        // Rockstar Dat54 Pitch (e.g. +400 cents on 0x68A35E88)
   uint16_t pop_pitch_var_cents = 200;   // Rockstar Dat54 PitchVariance (e.g. +-200 cents)
   std::vector<uint32_t> dump_valve;
-  std::vector<ResidentWaveEntry> dump_valve_tracks;  // Multitrack layers with exact Dat54 vol/pitch
+  std::vector<ResidentWaveEntry> dump_valve_tracks;  // Multitrack layers with exact Dat54 vol/pitch/delay/lpf
   int16_t dump_pitch_cents = 0;
   uint16_t dump_pitch_var_cents = 100;
   float brake_squeek_factor = 0.0f;
@@ -240,18 +288,20 @@ struct Dat10Synth {
 };
 
 struct ResolvedCarAudio {
+  bool has_granular_engine = false;
   std::string player_awc_rel_path;  // e.g. "banks/granular/supercar_8_us_v8.awc"
   std::string npc_awc_rel_path;     // e.g. "banks/granular_npc/supercar_8_us_v8_npc.awc"
   GranularVoiceTuning tuning;
+  GranularVoiceTuning npc_tuning;   // NPC-specific Dat54 clocks & channel gains!
   bool has_turbo = false;
   bool has_overrun_pops = false;
   float master_volume_db = 0.0f;
   float engine_max_cone_db = -1.0f;
   float exhaust_max_cone_db = -1.0f;
   float openness = 0.0f;
-  float interior_openness = 0.5f;
-  float max_rolloff_player = 1.0f;
-  float max_rolloff_npc = 1.0f;
+  float interior_openness = 0.0f;
+  float max_rolloff_player = 6.0f;
+  float max_rolloff_npc = 3.0f;
   uint32_t engine_synth_def = 0;
   uint32_t engine_synth_preset = 0;
   uint32_t exhaust_synth_def = 0;
@@ -273,7 +323,12 @@ class RelMetadataStore {
   void ResolveSoundWaves(uint32_t sound_hash, std::vector<ResolvedWaveRef>& out,
                          size_t max_waves = 8, int depth = 0,
                          int32_t accum_vol_mb = 0, int32_t accum_pitch_c = 0,
-                         uint16_t accum_pitch_var = 0) const;
+                         uint16_t accum_pitch_var = 0, uint16_t accum_pre_delay_ms = 0,
+                         uint16_t accum_lpf_hz = 0, uint16_t accum_attack_ms = 0) const;
+  void ResolveTier2Spec(uint32_t sound_hash, Tier2SoundSpec& out, bool allow_collision = false,
+                        int depth = 0, int32_t accum_vol_mb = 0, int32_t accum_pitch_c = 0,
+                        uint16_t accum_pitch_var = 0, uint16_t accum_pre_delay_ms = 0,
+                        uint16_t accum_lpf_hz = 0, uint16_t accum_attack_ms = 0) const;
 
   const Dat151CarAudioSettings* FindCarSettings(uint32_t hash) const;
   const Dat151GranularEngineAudioSettings* FindGranularEngine(uint32_t hash) const;
