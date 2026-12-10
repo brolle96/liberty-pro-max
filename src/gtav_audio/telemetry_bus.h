@@ -92,7 +92,7 @@ struct WorldAudioState {
   float time_step = 0.0f;           // 0x010FCB74
   float time_scale = 1.0f;          // 0x00F2E090 (clamped)
   float rain_wetness = 0.0f;        // 0x01311D90
-  uint32_t sfx_volume = 10;         // 0x010FC114 (0..10)
+  uint32_t sfx_volume = 10;         // 0x010FC11C (0..10; 0x010FC114 is Music/Radio)
   float sfx_gain = 1.0f;            // (sfx_volume / 10)^2
   bool menu_active = false;         // 0x010FC63F
   bool loadscreen_shown = false;    // 0x018CB06C
